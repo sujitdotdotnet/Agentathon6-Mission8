@@ -1,0 +1,186 @@
+name: SecAgents Security Assessment
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      gate_mode:
+        description: "How to handle CRITICAL/HIGH findings"
+        type: choice
+        default: human-approval
+        options:
+          - human-approval
+          - report-only
+          - strict-fail
+      demo_mode:
+        description: "Run SecAgents built-in demo scenario instead of scanning this repo"
+        type: boolean
+        default: false
+
+concurrency:
+  group: secagents-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  security-assessment:
+    name: Run SecAgents MCP Assessment
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      overall_risk: ${{ steps.scan.outputs.overall_risk }}
+      critical_count: ${{ steps.scan.outputs.critical_count }}
+      high_count: ${{ steps.scan.outputs.high_count }}
+      has_blocking_findings: ${{ steps.scan.outputs.has_blocking_findings }}
+      gate_mode: ${{ steps.config.outputs.gate_mode }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve gate mode
+        id: config
+        run: |
+          MODE="${{ inputs.gate_mode || vars.SECAGENTS_GATE_MODE || 'human-approval' }}"
+          echo "gate_mode=${MODE}" >> "$GITHUB_OUTPUT"
+          echo "Gate mode: ${MODE}"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install MCP client dependencies
+        run: pip install "mcp>=1.9,<2.0" httpx
+
+      - name: Run SecAgents MCP assessment
+        id: scan
+        env:
+          SECAGENTS_MCP_URL: ${{ vars.SECAGENTS_MCP_URL || 'https://secagents-mcp.onrender.com/mcp' }}
+          SECAGENTS_API_KEY: ${{ secrets.SECAGENTS_API_KEY }}
+          SECAGENTS_AUTH_HEADER: ${{ vars.SECAGENTS_AUTH_HEADER || 'Authorization' }}
+          SECAGENTS_AUTH_PREFIX: ${{ vars.SECAGENTS_AUTH_PREFIX }}
+          REPO_URL: https://github.com/${{ github.repository }}
+          IS_PRIVATE: ${{ github.event.repository.private }}
+          DEMO_MODE: ${{ inputs.demo_mode || 'false' }}
+        run: python scripts/run_secagents_mcp.py
+
+      - name: Publish report to GitHub Job Summary
+        if: always() && hashFiles('secagents-report.md') != ''
+        run: cat secagents-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload assessment artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: secagents-assessment-${{ github.sha }}
+          path: |
+            secagents-report.md
+            secagents-report.json
+          if-no-files-found: ignore
+
+      - name: Comment summary on pull request
+        if: always() && github.event_name == 'pull_request' && hashFiles('secagents-report.md') != ''
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- secagents-mcp-report -->';
+            const risk = '${{ steps.scan.outputs.overall_risk }}' || 'UNKNOWN';
+            const crit = '${{ steps.scan.outputs.critical_count }}' || '0';
+            const high = '${{ steps.scan.outputs.high_count }}' || '0';
+            const blocking = '${{ steps.scan.outputs.has_blocking_findings }}' === 'true';
+            const mode = '${{ steps.config.outputs.gate_mode }}';
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const status = !blocking
+              ? 'PASS (no CRITICAL/HIGH findings)'
+              : mode === 'human-approval'
+                ? 'WAITING FOR HUMAN APPROVAL (`security-approval` environment)'
+                : mode === 'strict-fail'
+                  ? 'FAIL (blocked by strict-fail policy)'
+                  : 'REPORTED (non-blocking report-only mode)';
+            const report = fs.readFileSync('secagents-report.md', 'utf8');
+            const excerpt = report.length > 4000 ? report.slice(0, 4000) + '\n\n_(truncated — see full report in Actions summary & artifact)_' : report;
+            const body = [
+              marker,
+              `### SecAgents Security Assessment`,
+              ``,
+              `| Metric | Value |`,
+              `| --- | --- |`,
+              `| Overall Risk | \`${risk}\` |`,
+              `| CRITICAL | \`${crit}\` |`,
+              `| HIGH | \`${high}\` |`,
+              `| Gate Status | ${status} |`,
+              `| Full Report | [View Actions run & artifacts](${runUrl}) |`,
+              ``,
+              `<details><summary>Report excerpt</summary>`,
+              ``,
+              excerpt,
+              ``,
+              `</details>`,
+            ].join('\n');
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }
+
+  human-approval-gate:
+    name: Human Approval Gate (CRITICAL/HIGH)
+    needs: security-assessment
+    if: needs.security-assessment.outputs.has_blocking_findings == 'true' && needs.security-assessment.outputs.gate_mode == 'human-approval'
+    runs-on: ubuntu-latest
+    environment: security-approval
+    steps:
+      - name: Record manual approval decision
+        run: |
+          {
+            echo "## Human Approval Gate — Approved (PASS)"
+            echo ""
+            echo "- **Approved by:** \`${{ github.actor }}\`"
+            echo "- **Commit:** \`${{ github.sha }}\`"
+            echo "- **Overall Risk:** \`${{ needs.security-assessment.outputs.overall_risk }}\`"
+            echo "- **CRITICAL:** \`${{ needs.security-assessment.outputs.critical_count }}\`"
+            echo "- **HIGH:** \`${{ needs.security-assessment.outputs.high_count }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  strict-policy-fail:
+    name: Security Policy Gate (Fail on CRITICAL/HIGH)
+    needs: security-assessment
+    if: needs.security-assessment.outputs.has_blocking_findings == 'true' && needs.security-assessment.outputs.gate_mode == 'strict-fail'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail check due to CRITICAL/HIGH findings
+        run: |
+          {
+            echo "## Security Policy Gate — FAILED"
+            echo ""
+            echo "Strict-fail mode blocked this run because CRITICAL/HIGH findings were detected."
+            echo ""
+            echo "- **Overall Risk:** \`${{ needs.security-assessment.outputs.overall_risk }}\`"
+            echo "- **CRITICAL:** \`${{ needs.security-assessment.outputs.critical_count }}\`"
+            echo "- **HIGH:** \`${{ needs.security-assessment.outputs.high_count }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 1

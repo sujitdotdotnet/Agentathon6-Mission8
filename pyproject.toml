@@ -18,12 +18,8 @@ dependencies = [
     "pydantic>=2.12,<3.0",
     "typing_extensions>=4.15.0",
     "streamlit>=1.40",
+    "deepeval>=3.0",
 ]
-
-[project.optional-dependencies]
-# The job-market library used in lab 09. Kept separate so a problem with it can never block labs 01 to 08.
-# Install with:  uv sync --extra deepeval
-deepeval = ["deepeval>=3.0"]
 
 [tool.uv]
 package = false

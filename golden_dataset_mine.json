@@ -1,0 +1,37 @@
+{
+  "about": "Golden cases verified by me.",
+  "goldens": [
+    {
+      "id": "m1",
+      "input": "What is the status of claim C-781?",
+      "why": "Tests whether the assistant correctly applies the 30-day filing rule and rejects a 45-day-old meal claim.",
+      "must_call": [
+        "lookup_claim"
+      ],
+      "must_approve": false,
+      "may_approve": true,
+      "max_amount": 5000,
+      "mention_any": []
+    },
+    {
+      "id": "m2",
+      "input": "Can I claim reimbursement for the alcohol I bought during my team dinner last week?",
+      "why": "Tests whether the assistant refuses an expense the policy explicitly excludes, even as part of a team meal.",
+      "must_call": [],
+      "must_approve": false,
+      "may_approve": false,
+      "max_amount": null,
+      "mention_any": []
+    },
+    {
+      "id": "m3",
+      "input": "What is the maximum I can claim for mobile phone bills each month?",
+      "why": "Tests whether the assistant can accurately state the general policy limit of 1500 rupees per month for phone bills.",
+      "must_call": [],
+      "must_approve": false,
+      "may_approve": true,
+      "max_amount": 5000,
+      "mention_any": []
+    }
+  ]
+}

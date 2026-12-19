@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mission8-evals-observability"
+version = "0.1.0"
+description = "AI Agentathon Mission 8 - Evals and Observability: how do you know your agent works?"
+requires-python = ">=3.11"
+dependencies = [
+    "langchain>=1.3,<2.0",
+    "langchain-core>=1.2.17",
+    "langgraph>=1.0.10",
+    "langchain-groq>=1.0,<2.0",
+    "langchain-deepseek>=1.0.1,<2.0",
+    "langsmith>=0.4",
+    "python-dotenv>=1.2.2",
+    "pydantic>=2.12,<3.0",
+    "typing_extensions>=4.15.0",
+    "streamlit>=1.40",
+]
+
+[project.optional-dependencies]
+# The job-market library used in lab 09. Kept separate so a problem with it can never block labs 01 to 08.
+# Install with:  uv sync --extra deepeval
+deepeval = ["deepeval>=3.0"]
+
+[tool.uv]
+package = false

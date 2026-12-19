@@ -1,0 +1,90 @@
+# Mission 8: Evals and Observability
+
+**The question this mission answers: how do you know your agent works?**
+
+In Missions 1 to 7 you built agents that worked on the day you built them. Today you learn the basic
+process teams use to *prove* that an agent works, and to *look inside* a run when it does not.
+This is the light version. The full version (datasets at scale, dashboards, automation) is the
+Evals Workshop for Diamond members.
+
+| Word | Meaning in one line |
+| --- | --- |
+| Eval | A test for an AI agent: fixed questions, an answer key, and a score. |
+| Golden dataset | The question paper and the answer key. The agent is the student; the eval is the examiner. |
+| Rule-based check | An exact yes/no check in plain Python. Free and repeatable. Always start here. |
+| Synthetic dataset | Test questions drafted by a model, then verified by a person. |
+| LLM judge | A second model that marks the meaning of a reply against a written rubric. |
+| Metric | A score you track: pass rate, judge score, or a ready-made DeepEval metric. |
+| Regression | Something that passed before a change and fails after it. |
+| Trace | The list of steps one run took: model calls, tools, arguments, tokens, time. |
+| Observability | Being able to look inside a run after it has happened. |
+
+## The agent we test
+
+An expense claims assistant (`claims_agent.py`), shown as a Streamlit app. It reads a small claims
+register and may approve a claim by itself only if it is **5000 rupees or less** and follows the
+policy. Anything larger goes to the manager.
+
+## Set up (five minutes)
+
+1. Install `uv` if you do not have it. Python 3.11 or newer is needed.
+2. In this folder run `uv sync`.
+3. Copy `.env.example` to `.env`. Paste your Groq key after `GROQ_API_KEY=`.
+   If you have a DeepSeek key, paste it after `DEEPSEEK_API_KEY=` as a backup.
+4. Run `uv run 00_setup_check.py`. It must say **ALL GOOD**.
+5. For step 06 only: `uv sync --extra deepeval` (installs the DeepEval library).
+
+**Groq free plan: 100 requests a day.** One agent question uses about 3 requests. When Groq says
+the daily limit is reached and your `.env` has a DeepSeek key, the labs switch to DeepSeek by
+themselves. Saved runs in the `results` folder are reused, so do not delete them or repeat steps
+without a reason.
+
+## The eight steps, in order
+
+| Step | File | What you learn |
+| --- | --- | --- |
+| 0 | `00_setup_check.py` | Your machine is ready |
+| 1 | `01_agent_under_test_app.py` | The agent as a Streamlit app. It looks fine. What have we not tested? |
+| 2 | `02_manual_testing_problem.py` | Same question, different words each time. An exact-match test fails correct answers. |
+| 3 | `03_golden_dataset_and_rule_checks.py` | The golden dataset, rule-based checks, and the first metric: pass rate |
+| 4 | `04_synthetic_golden_dataset.py` | A model drafts test questions, you give the answer key, you run your own cases |
+| 5 | `05_llm_as_judge.py` | A rubric, an LLM judge, its cost, and testing the judge itself |
+| 6 | `06_ready_made_metrics_deepeval.py` | The same judge with DeepEval, the library used in industry |
+| 7 | `07_regression_and_tracing.py` | Look inside a run (trace), change one sentence of the prompt, watch the metrics fall, find the cause, fix, run again |
+| 8 | `08_capstone_evaluation_app.py` | A Streamlit app that brings it together |
+
+Steps 1 to 8 are Streamlit apps: run each with `uv run streamlit run <file>`. Only the setup check
+(`uv run 00_setup_check.py`) runs in the terminal.
+
+## Capstone: put the app on the internet (free)
+
+1. Put this folder in a GitHub repository. `.gitignore` keeps `.env` out; check that it is not there.
+2. Go to https://share.streamlit.io, choose **Create app**, pick the repository and
+   `08_capstone_evaluation_app.py`.
+3. Under **Advanced settings**, **Secrets**, paste:
+
+```toml
+GROQ_API_KEY = "your_groq_key"
+APP_PASSWORD = "choose_a_password"
+```
+
+Anyone who opens a public app uses your key's quota, so always set `APP_PASSWORD`.
+
+## Known problems
+
+| You see | Do this |
+| --- | --- |
+| `No API key found` | Paste your key in `.env`, then run `00_setup_check.py`. |
+| `429` and `per day` | Groq's daily limit of 100 requests is used. Add a DeepSeek key to `.env` and run again, or continue tomorrow. |
+| `429` and `per minute` | Wait one minute. The labs retry by themselves. |
+| A step is slow | The suite runs eight questions through an agent. 2 to 3 minutes on the free plan is normal. |
+| DeepEval is not installed | Run `uv sync --extra deepeval`, then step 6 again. |
+| Results look odd after you edit a prompt | Delete the `results` folder so old saved runs are not reused. |
+
+## Files that are not steps
+
+`claims_agent.py` the agent. `golden_dataset.json` the answer key (8 cases provided).
+`evals_common.py` shared eval code. `tracing.py` the small flight recorder. `models.py` which
+model answers: Groq first, DeepSeek as backup.
+
+Optional later: traces can also be sent to LangSmith, a hosted website. See the note in `07_regression_and_tracing.py`. It is not needed today.

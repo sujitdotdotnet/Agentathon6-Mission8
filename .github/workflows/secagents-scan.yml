@@ -19,6 +19,10 @@ on:
         description: "Run SecAgents built-in demo scenario instead of scanning this repo"
         type: boolean
         default: false
+      require_approval_always:
+        description: "Always pause at Human Approval Gate (even if risk is LOW/MEDIUM)"
+        type: boolean
+        default: false
 
 concurrency:
   group: secagents-${{ github.workflow }}-${{ github.ref }}
@@ -37,29 +41,36 @@ jobs:
       overall_risk: ${{ steps.scan.outputs.overall_risk }}
       critical_count: ${{ steps.scan.outputs.critical_count }}
       high_count: ${{ steps.scan.outputs.high_count }}
+      medium_count: ${{ steps.scan.outputs.medium_count }}
+      low_count: ${{ steps.scan.outputs.low_count }}
+      total_findings: ${{ steps.scan.outputs.total_findings }}
       has_blocking_findings: ${{ steps.scan.outputs.has_blocking_findings }}
+      has_any_findings: ${{ steps.scan.outputs.has_any_findings }}
       gate_mode: ${{ steps.config.outputs.gate_mode }}
+      require_approval: ${{ steps.config.outputs.require_approval }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Resolve gate mode
+      - name: Resolve workflow configuration
         id: config
         run: |
           MODE="${{ inputs.gate_mode || vars.SECAGENTS_GATE_MODE || 'human-approval' }}"
+          REQ_APPROVAL="${{ inputs.require_approval_always || vars.SECAGENTS_APPROVE_ALL_FINDINGS || 'false' }}"
           echo "gate_mode=${MODE}" >> "$GITHUB_OUTPUT"
-          echo "Gate mode: ${MODE}"
+          echo "require_approval=${REQ_APPROVAL}" >> "$GITHUB_OUTPUT"
+          echo "Gate mode: ${MODE} | Always require approval: ${REQ_APPROVAL}"
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install MCP client dependencies
-        run: pip install "mcp>=1.9,<2.0" httpx
+      - name: Install MCP client and PPTX dependencies
+        run: pip install "mcp>=1.9,<2.0" httpx python-pptx
 
-      - name: Run SecAgents MCP assessment
+      - name: Run SecAgents MCP assessment & generate all reports
         id: scan
         env:
           SECAGENTS_MCP_URL: ${{ vars.SECAGENTS_MCP_URL || 'https://secagents-mcp.onrender.com/mcp' }}
@@ -72,21 +83,19 @@ jobs:
         run: python scripts/run_secagents_mcp.py
 
       - name: Publish report to GitHub Job Summary
-        if: always() && hashFiles('secagents-report.md') != ''
-        run: cat secagents-report.md >> "$GITHUB_STEP_SUMMARY"
+        if: always() && hashFiles('reports/secagents-report.md') != ''
+        run: cat reports/secagents-report.md >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload assessment artifacts
-        if: always()
+      - name: Upload all assessment reports (MD, JSON, DOCX, XLSX, PDF, PPTX)
+        if: always() && hashFiles('reports/*') != ''
         uses: actions/upload-artifact@v4
         with:
-          name: secagents-assessment-${{ github.sha }}
-          path: |
-            secagents-report.md
-            secagents-report.json
+          name: secagents-reports-${{ github.sha }}
+          path: reports/
           if-no-files-found: ignore
 
       - name: Comment summary on pull request
-        if: always() && github.event_name == 'pull_request' && hashFiles('secagents-report.md') != ''
+        if: always() && github.event_name == 'pull_request' && hashFiles('reports/secagents-report.md') != ''
         uses: actions/github-script@v7
         with:
           script: |
@@ -95,18 +104,21 @@ jobs:
             const risk = '${{ steps.scan.outputs.overall_risk }}' || 'UNKNOWN';
             const crit = '${{ steps.scan.outputs.critical_count }}' || '0';
             const high = '${{ steps.scan.outputs.high_count }}' || '0';
+            const med = '${{ steps.scan.outputs.medium_count }}' || '0';
+            const low = '${{ steps.scan.outputs.low_count }}' || '0';
             const blocking = '${{ steps.scan.outputs.has_blocking_findings }}' === 'true';
+            const alwaysApprove = '${{ steps.config.outputs.require_approval }}' === 'true';
             const mode = '${{ steps.config.outputs.gate_mode }}';
             const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
-            const status = !blocking
-              ? 'PASS (no CRITICAL/HIGH findings)'
-              : mode === 'human-approval'
-                ? 'WAITING FOR HUMAN APPROVAL (`security-approval` environment)'
-                : mode === 'strict-fail'
+            const status = mode === 'report-only'
+              ? 'REPORTED (non-blocking report-only mode)'
+              : (blocking || alwaysApprove) && mode === 'human-approval'
+                ? 'WAITING FOR HUMAN APPROVAL (`security-approval` — creates Jira ticket & notifies Slack when approved)'
+                : blocking && mode === 'strict-fail'
                   ? 'FAIL (blocked by strict-fail policy)'
-                  : 'REPORTED (non-blocking report-only mode)';
-            const report = fs.readFileSync('secagents-report.md', 'utf8');
-            const excerpt = report.length > 4000 ? report.slice(0, 4000) + '\n\n_(truncated — see full report in Actions summary & artifact)_' : report;
+                  : 'PASS (no CRITICAL/HIGH findings)';
+            const report = fs.readFileSync('reports/secagents-report.md', 'utf8');
+            const excerpt = report.length > 4000 ? report.slice(0, 4000) + '\n\n_(truncated — download full MD/JSON/DOCX/XLSX/PDF/PPTX reports from Actions artifacts)_' : report;
             const body = [
               marker,
               `### SecAgents Security Assessment`,
@@ -114,10 +126,10 @@ jobs:
               `| Metric | Value |`,
               `| --- | --- |`,
               `| Overall Risk | \`${risk}\` |`,
-              `| CRITICAL | \`${crit}\` |`,
-              `| HIGH | \`${high}\` |`,
+              `| Findings (C / H / M / L) | \`${crit}\` / \`${high}\` / \`${med}\` / \`${low}\` |`,
+              `| Reports Generated | \`MD\`, \`JSON\`, \`DOCX\`, \`XLSX\`, \`PDF\`, \`PPTX\` |`,
               `| Gate Status | ${status} |`,
-              `| Full Report | [View Actions run & artifacts](${runUrl}) |`,
+              `| Download Reports | [View Actions run & artifacts](${runUrl}) |`,
               ``,
               `<details><summary>Report excerpt</summary>`,
               ``,
@@ -148,23 +160,55 @@ jobs:
             }
 
   human-approval-gate:
-    name: Human Approval Gate (CRITICAL/HIGH)
+    name: Human Approval Gate → Jira Ticket & Slack Notify
     needs: security-assessment
-    if: needs.security-assessment.outputs.has_blocking_findings == 'true' && needs.security-assessment.outputs.gate_mode == 'human-approval'
+    if: >-
+      needs.security-assessment.outputs.gate_mode == 'human-approval' &&
+      (needs.security-assessment.outputs.has_blocking_findings == 'true' ||
+       needs.security-assessment.outputs.require_approval == 'true')
     runs-on: ubuntu-latest
     environment: security-approval
+    outputs:
+      jira_issue_key: ${{ steps.notify.outputs.jira_issue_key }}
+      jira_issue_url: ${{ steps.notify.outputs.jira_issue_url }}
+      slack_notified: ${{ steps.notify.outputs.slack_notified }}
     steps:
-      - name: Record manual approval decision
-        run: |
-          {
-            echo "## Human Approval Gate — Approved (PASS)"
-            echo ""
-            echo "- **Approved by:** \`${{ github.actor }}\`"
-            echo "- **Commit:** \`${{ github.sha }}\`"
-            echo "- **Overall Risk:** \`${{ needs.security-assessment.outputs.overall_risk }}\`"
-            echo "- **CRITICAL:** \`${{ needs.security-assessment.outputs.critical_count }}\`"
-            echo "- **HIGH:** \`${{ needs.security-assessment.outputs.high_count }}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download assessment reports artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: secagents-reports-${{ github.sha }}
+          path: reports
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install notification dependencies
+        run: pip install httpx
+
+      - name: Create Jira ticket & send Slack notification
+        id: notify
+        env:
+          JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL || vars.JIRA_BASE_URL }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          JIRA_PROJECT_KEY: ${{ secrets.JIRA_PROJECT_KEY || vars.JIRA_PROJECT_KEY }}
+          JIRA_ISSUE_TYPE: ${{ vars.JIRA_ISSUE_TYPE || 'Bug' }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          APPROVED_BY: ${{ github.actor }}
+          REPO_NAME: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          FALLBACK_RISK: ${{ needs.security-assessment.outputs.overall_risk }}
+          FALLBACK_CRITICAL: ${{ needs.security-assessment.outputs.critical_count }}
+          FALLBACK_HIGH: ${{ needs.security-assessment.outputs.high_count }}
+          FALLBACK_MEDIUM: ${{ needs.security-assessment.outputs.medium_count }}
+          FALLBACK_LOW: ${{ needs.security-assessment.outputs.low_count }}
+        run: python scripts/post_approval_notify.py
 
   strict-policy-fail:
     name: Security Policy Gate (Fail on CRITICAL/HIGH)

@@ -79,11 +79,14 @@ Anyone who opens a public app uses your key's quota, so always set `APP_PASSWORD
 ## Automated Security Assessment (SecAgents MCP)
 
 Every push and pull request targeting `main` runs the GitHub Actions workflow
-`.github/workflows/secagents-scan.yml`, which calls the SecAgents MCP server
-(`https://secagents-mcp.onrender.com/mcp`) via `scripts/run_secagents_mcp.py` and publishes:
+`.github/workflows/secagents-scan.yml`, which connects to the SecAgents MCP server
+(`https://secagents-mcp.onrender.com/mcp`) via `scripts/run_secagents_mcp.py`, executes
+`run_assessment` + follow-up analysis tools (summary, findings, correlation, critic review,
+compliance, incident playbook, containment proposals, and CISA KEV lookups), and publishes:
 
 - Full Markdown assessment report in the **Actions Job Summary**
-- Downloadable `secagents-report.md` and `secagents-report.json` **artifacts**
+- Downloadable **`secagents-reports-<sha>`** artifact containing **all 6 report formats**:
+  `MD`, `JSON`, `DOCX`, `XLSX`, `PDF` (native from SecAgents MCP) and `PPTX` (executive deck)
 - Summary comment on pull requests (when opened or updated)
 
 ### One-time setup
@@ -94,18 +97,35 @@ Every push and pull request targeting `main` runs the GitHub Actions workflow
    gh secret set SECAGENTS_API_KEY --repo sujitdotdotnet/Agentathon6-Mission8
    ```
 
-2. *(Optional)* Configure repository variables under **Settings → Secrets and variables → Actions → Variables**:
+2. *(Optional)* Add **Jira** and **Slack** secrets to enable automatic ticket creation and
+   notifications after the Human Approval Gate approves a run:
+
+   ```powershell
+   gh secret set JIRA_BASE_URL --repo sujitdotdotnet/Agentathon6-Mission8
+   gh secret set JIRA_EMAIL --repo sujitdotdotnet/Agentathon6-Mission8
+   gh secret set JIRA_API_TOKEN --repo sujitdotdotnet/Agentathon6-Mission8
+   gh secret set JIRA_PROJECT_KEY --repo sujitdotdotnet/Agentathon6-Mission8
+   gh secret set SLACK_WEBHOOK_URL --repo sujitdotdotnet/Agentathon6-Mission8
+   ```
+
+3. *(Optional)* Configure repository variables under **Settings → Secrets and variables → Actions → Variables**:
    - `SECAGENTS_GATE_MODE`: `human-approval` (default), `report-only`, or `strict-fail`
+   - `SECAGENTS_APPROVE_ALL_FINDINGS`: `true` to pause at the approval gate even for `LOW`/`MEDIUM` runs
+   - `JIRA_ISSUE_TYPE`: defaults to `Bug`
    - `SECAGENTS_MCP_URL`: defaults to `https://secagents-mcp.onrender.com/mcp`
    - `SECAGENTS_AUTH_HEADER`: defaults to `Authorization` (set e.g. `X-API-Key` if needed)
    - `SECAGENTS_AUTH_PREFIX`: defaults to `Bearer ` for `Authorization` (or empty for custom headers; set `none` for raw token)
 
-### Human Approval Gate
+### Human Approval Gate → Jira & Slack
 
-When `CRITICAL` or `HIGH` findings are detected in the default `human-approval` mode, the
-`Human Approval Gate (CRITICAL/HIGH)` job pauses in the **`security-approval`** GitHub Environment
-(reviewer: `@sujitdotdotnet`). Review the report in the Actions summary, then click
-**Approve and deploy** to **PASS** or **Reject** to **FAIL** the check.
+When `CRITICAL` or `HIGH` findings are detected in the default `human-approval` mode (or when
+`require_approval_always` is enabled), the `Human Approval Gate → Jira Ticket & Slack Notify` job
+pauses in the **`security-approval`** GitHub Environment (reviewer: `@sujitdotdotnet`). Review the
+report in the Actions summary, then click:
+
+- **Approve and deploy** → marks the check **PASS**, creates a **Jira ticket** with findings and
+  artifact link, and posts a **Slack notification** (`scripts/post_approval_notify.py`).
+- **Reject** → marks the check **FAIL** without creating a ticket or sending a Slack notification.
 
 ## Known problems
 

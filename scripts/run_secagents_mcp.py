@@ -1,37 +1,64 @@
 """
 GitHub Actions MCP client for the SecAgents Security Assessment server.
 
-Connects to the SecAgents Streamable HTTP MCP endpoint in a single session so
-follow-up tools (summary, findings, correlation, critic review, compliance,
-and report generation) inspect the assessment that was just executed.
+Aligned with the exact schemas in secagents/mcp_server.py and secagents/mcp_work.py:
+  - run_assessment(logs, requirements, dockerfile, config, code, github, demo)
+  - Follow-up tools in the same MCP session:
+      get_assessment_summary, get_findings, get_correlation, get_critic_review,
+      get_compliance, get_incident_steps, get_containment_actions,
+      check_known_exploited (for discovered CVEs)
+  - All 5 native report formats via generate_report(format=...):
+      md (text), json, docx, xlsx, pdf (base64 decoded)
+  - Plus an executive PPTX slide deck built from the structured assessment data
+    via python-pptx (saved to reports/secagents-report.pptx).
 
-Environment variables:
-  SECAGENTS_MCP_URL       MCP endpoint URL (default: https://secagents-mcp.onrender.com/mcp)
-  SECAGENTS_API_KEY       Authentication token (stored as a GitHub Actions secret)
-  SECAGENTS_AUTH_HEADER   Header name (default: Authorization)
-  SECAGENTS_AUTH_PREFIX   Header value prefix (default: "Bearer ")
-  REPO_URL                Full GitHub repository URL (e.g. https://github.com/owner/repo)
-  IS_PRIVATE              "true" if repository is private (sends local file snapshot)
-  DEMO_MODE               "true" to run the built-in demo scenario instead of the repo
-  GITHUB_OUTPUT           GitHub Actions output file path (optional locally)
+Every SecAgents --full tool returns an envelope:
+  {"tool", "status", "data", "warnings", "redactions", "truncated"}
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import re
 import sys
+import tomllib
 from pathlib import Path
 from typing import Any
 
 DEFAULT_MCP_URL = "https://secagents-mcp.onrender.com/mcp"
-EXCLUDED_DIRS = {".git", ".venv", "venv", "__pycache__", "results", "node_modules", ".mypy_cache", ".pytest_cache"}
-EXCLUDED_FILES = {"uv.lock", "package-lock.json", "poetry.lock", "pnpm-lock.yaml", "secagents-report.md", "secagents-report.json"}
+REPORTS_DIR = Path("reports")
+NATIVE_REPORT_FORMATS = ("md", "json", "docx", "xlsx", "pdf")
+DEFAULT_FINDING_SECTIONS = ("vulns", "owasp", "logs", "cves", "incidents", "compliance")
+
+EXCLUDED_DIRS = {
+    ".git",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "results",
+    "reports",
+    "node_modules",
+    ".mypy_cache",
+    ".pytest_cache",
+}
+EXCLUDED_FILES = {
+    "uv.lock",
+    "package-lock.json",
+    "poetry.lock",
+    "pnpm-lock.yaml",
+    "secagents-report.md",
+    "secagents-report.json",
+}
 MAX_FILE_BYTES = 120_000
-MAX_TOTAL_BYTES = 600_000
+MAX_CODE_BYTES = 1_800_000
+MAX_CODE_FILES = 250
+MAX_KEV_LOOKUPS = 10
+
 SEVERITY_RANK = {"NONE": 0, "INFO": 1, "LOW": 2, "MEDIUM": 3, "HIGH": 4, "CRITICAL": 5}
+CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.IGNORECASE)
 
 
 def _is_excluded_path(path: Path) -> bool:
@@ -41,7 +68,7 @@ def _is_excluded_path(path: Path) -> bool:
     name = path.name
     if name == ".env" or name.startswith(".env.") or name in EXCLUDED_FILES:
         return True
-    if name.endswith((".pem", ".key", ".p12", ".pfx", ".pyc")):
+    if name.endswith((".pem", ".key", ".p12", ".pfx", ".pyc", ".pdf", ".docx", ".xlsx", ".pptx", ".zip")):
         return True
     return False
 
@@ -71,27 +98,50 @@ def build_headers(
     return {header: f"{prefix}{token}"}
 
 
-def collect_workspace_payload(root: Path = Path(".")) -> dict[str, Any]:
-    """Collect safe, non-secret repository files for private repos or file-based schemas."""
-    payload: dict[str, Any] = {}
-    total_bytes = 0
-
+def extract_requirements_text(root: Path = Path(".")) -> str:
+    """Return requirements.txt contents, or pinned package==version lines parsed from uv.lock."""
     req_file = root / "requirements.txt"
     if req_file.is_file() and not _is_excluded_path(req_file):
-        text = req_file.read_text(encoding="utf-8", errors="ignore")[:MAX_FILE_BYTES]
-        payload["requirements_txt"] = text
-        total_bytes += len(text.encode("utf-8"))
+        return req_file.read_text(encoding="utf-8", errors="ignore")[:MAX_CODE_BYTES].strip()
 
-    dockerfile = root / "Dockerfile"
-    if dockerfile.is_file() and not _is_excluded_path(dockerfile):
-        text = dockerfile.read_text(encoding="utf-8", errors="ignore")[:MAX_FILE_BYTES]
-        payload["dockerfile"] = text
-        total_bytes += len(text.encode("utf-8"))
+    uv_lock = root / "uv.lock"
+    if not uv_lock.is_file():
+        return ""
+    try:
+        data = tomllib.loads(uv_lock.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"[warn] Could not parse uv.lock: {exc}", file=sys.stderr)
+        return ""
 
-    yaml_parts: list[str] = []
-    source_files: dict[str, str] = {}
+    pinned: list[str] = []
+    seen: set[str] = set()
+    for pkg in data.get("package", []):
+        if not isinstance(pkg, dict):
+            continue
+        name = str(pkg.get("name", "")).strip()
+        version = str(pkg.get("version", "")).strip()
+        source = pkg.get("source", {}) or {}
+        if isinstance(source, dict) and ("virtual" in source or "editable" in source):
+            continue
+        if not name or not version:
+            continue
+        line = f"{name}=={version}"
+        key = line.lower()
+        if key not in seen:
+            seen.add(key)
+            pinned.append(line)
+    return "\n".join(sorted(pinned))[:MAX_CODE_BYTES]
+
+
+def collect_workspace_code_bundle(root: Path = Path(".")) -> str:
+    """Bundle safe repository source files using SecAgents' '### FILE: path' delimiter."""
+    chunks: list[str] = []
+    total_bytes = 0
+    count = 0
 
     for path in sorted(root.rglob("*")):
+        if count >= MAX_CODE_FILES:
+            break
         if not path.is_file():
             continue
         rel = path.relative_to(root)
@@ -100,24 +150,45 @@ def collect_workspace_payload(root: Path = Path(".")) -> dict[str, Any]:
         if rel.name in {"requirements.txt", "Dockerfile"}:
             continue
         suffix = rel.suffix.lower()
-        if suffix not in {".py", ".yaml", ".yml", ".toml", ".json"}:
+        if suffix not in {".py", ".js", ".ts", ".tsx", ".jsx", ".yaml", ".yml", ".toml", ".json", ".sh", ".sql"}:
             continue
         size = path.stat().st_size
-        if size == 0 or size > MAX_FILE_BYTES or total_bytes + size > MAX_TOTAL_BYTES:
+        if size == 0 or size > MAX_FILE_BYTES or total_bytes + size > MAX_CODE_BYTES:
             continue
-        content = path.read_text(encoding="utf-8", errors="ignore")
-        total_bytes += len(content.encode("utf-8"))
-        posix_rel = rel.as_posix()
-        if suffix in {".yaml", ".yml"}:
-            yaml_parts.append(f"# --- {posix_rel} ---\n{content}")
-        else:
-            source_files[posix_rel] = content
+        body = path.read_text(encoding="utf-8", errors="ignore")
+        if "\x00" in body:
+            continue
+        header = f"### FILE: {rel.as_posix()}\n"
+        chunk = header + body.rstrip("\n") + "\n"
+        chunk_bytes = len(chunk.encode("utf-8", errors="replace"))
+        if total_bytes + chunk_bytes > MAX_CODE_BYTES:
+            break
+        chunks.append(chunk)
+        total_bytes += chunk_bytes
+        count += 1
 
-    if yaml_parts:
-        payload["config_yaml"] = "\n\n".join(yaml_parts)
-    if source_files:
-        payload["source_files"] = source_files
-    return payload
+    return "\n".join(chunks)
+
+
+def collect_config_yaml(root: Path = Path(".")) -> str:
+    """Combine non-secret YAML configuration files from the repository."""
+    parts: list[str] = []
+    total_bytes = 0
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(root)
+        if _is_excluded_path(rel):
+            continue
+        if rel.suffix.lower() not in {".yaml", ".yml"}:
+            continue
+        size = path.stat().st_size
+        if size == 0 or size > MAX_FILE_BYTES or total_bytes + size > 250_000:
+            continue
+        body = path.read_text(encoding="utf-8", errors="ignore")
+        parts.append(f"# --- {rel.as_posix()} ---\n{body}")
+        total_bytes += len(body.encode("utf-8", errors="replace"))
+    return "\n\n".join(parts)
 
 
 def _schema_props(schema: dict[str, Any] | None) -> dict[str, Any]:
@@ -144,42 +215,53 @@ def build_assessment_args(
     demo_mode: bool = False,
     workspace_root: Path = Path("."),
 ) -> dict[str, Any]:
-    """Build arguments for run_assessment matched to its live MCP input schema."""
+    """Build arguments matching SecAgents' run_assessment schema.
+
+    Never passes both `github` and `code` (SecAgents rejects that combination).
+    """
     props = _schema_props(schema)
 
     if demo_mode:
-        demo_key = _find_prop(props, ("demo", "use_demo", "demo_mode"))
-        return {demo_key or "demo": True}
-
-    repo_key = _find_prop(
-        props,
-        ("github_url", "repo_url", "github_repo", "repository_url", "repo", "url"),
-    )
-    if not is_private and repo_url and (repo_key is not None or not props):
-        return {repo_key or "repo_url": repo_url}
-
-    collected = collect_workspace_payload(workspace_root)
-    if not props:
-        return collected
+        demo_key = _find_prop(props, ("demo", "use_demo", "demo_mode")) or "demo"
+        return {demo_key: True}
 
     args: dict[str, Any] = {}
-    field_candidates: dict[str, tuple[str, ...]] = {
-        "requirements_txt": ("requirements_txt", "requirements", "requirements_content", "deps"),
-        "dockerfile": ("dockerfile", "dockerfile_content", "docker_file"),
-        "config_yaml": ("config_yaml", "system_config", "config", "yaml_config", "config_text"),
-        "source_files": ("source_files", "files", "code_files", "sources", "source_code"),
-    }
-    for data_key, candidates in field_candidates.items():
-        if data_key not in collected:
-            continue
-        matched = _find_prop(props, candidates)
-        if not matched:
-            continue
-        prop_type = str(props[matched].get("type", "")).lower()
-        value = collected[data_key]
-        if data_key == "source_files" and prop_type == "string":
-            value = "\n\n".join(f"# === {k} ===\n{v}" for k, v in value.items())
-        args[matched] = value
+    repo_key = _find_prop(
+        props,
+        ("github", "github_url", "repo_url", "github_repo", "repository_url", "repo", "url"),
+    )
+    req_key = _find_prop(props, ("requirements", "requirements_txt", "requirements_content", "deps"))
+    docker_key = _find_prop(props, ("dockerfile", "dockerfile_content", "docker_file"))
+    cfg_key = _find_prop(props, ("config", "config_yaml", "system_config", "yaml_config"))
+    code_key = _find_prop(props, ("code", "source_files", "files", "code_files"))
+
+    requirements_text = extract_requirements_text(workspace_root)
+    dockerfile_path = workspace_root / "Dockerfile"
+    dockerfile_text = (
+        dockerfile_path.read_text(encoding="utf-8", errors="ignore")[:MAX_FILE_BYTES]
+        if dockerfile_path.is_file() and not _is_excluded_path(dockerfile_path)
+        else ""
+    )
+    config_text = collect_config_yaml(workspace_root)
+
+    if not is_private and repo_url and (repo_key is not None or not props):
+        args[repo_key or "github"] = repo_url
+        if requirements_text and (req_key is not None or not props):
+            args[req_key or "requirements"] = requirements_text
+        if config_text and (cfg_key is not None or not props):
+            args[cfg_key or "config"] = config_text
+        return args
+
+    # Private repo (or schema without repo link): send '### FILE:' code bundle instead of github
+    code_bundle = collect_workspace_code_bundle(workspace_root)
+    if code_bundle and (code_key is not None or not props):
+        args[code_key or "code"] = code_bundle
+    if requirements_text and (req_key is not None or not props):
+        args[req_key or "requirements"] = requirements_text
+    if dockerfile_text and (docker_key is not None or not props):
+        args[docker_key or "dockerfile"] = dockerfile_text
+    if config_text and (cfg_key is not None or not props):
+        args[cfg_key or "config"] = config_text
 
     if not args and repo_key and repo_url:
         args[repo_key] = repo_url
@@ -187,7 +269,7 @@ def build_assessment_args(
 
 
 def build_report_args(schema: dict[str, Any] | None, fmt: str) -> dict[str, Any]:
-    """Build arguments for generate_report matched to its live MCP input schema."""
+    """Build arguments for generate_report using SecAgents' exact format codes (md/json/docx/xlsx/pdf)."""
     props = _schema_props(schema)
     fmt_key = _find_prop(props, ("format", "report_format", "output_format", "export_format")) or "format"
     if fmt_key in props and isinstance(props[fmt_key].get("enum"), list):
@@ -195,25 +277,20 @@ def build_report_args(schema: dict[str, Any] | None, fmt: str) -> dict[str, Any]
         for val in enum_vals:
             if str(val).lower() == fmt.lower():
                 return {fmt_key: val}
-            if fmt.lower() == "markdown" and str(val).lower() in {"md", "markdown"}:
+            if fmt.lower() == "md" and str(val).lower() in {"md", "markdown"}:
                 return {fmt_key: val}
     return {fmt_key: fmt}
 
 
-def build_findings_args(schema: dict[str, Any] | None) -> dict[str, Any]:
-    """Return empty dict unless get_findings explicitly requires parameters."""
-    if not isinstance(schema, dict):
-        return {}
-    required = schema.get("required") or []
+def discover_finding_sections(schema: dict[str, Any] | None) -> list[str]:
+    """Extract section enum names from get_findings schema if declared."""
     props = _schema_props(schema)
-    args: dict[str, Any] = {}
-    for req in required:
-        spec = props.get(req, {})
-        if isinstance(spec.get("enum"), list) and spec["enum"]:
-            args[req] = spec["enum"][0]
-        elif str(spec.get("type", "")).lower() == "string":
-            args[req] = "all"
-    return args
+    sec_key = _find_prop(props, ("section", "category", "agent"))
+    if sec_key and isinstance(props[sec_key].get("enum"), list):
+        vals = [str(v) for v in props[sec_key]["enum"] if str(v).strip()]
+        if vals:
+            return vals
+    return list(DEFAULT_FINDING_SECTIONS)
 
 
 def extract_text(result: Any) -> str:
@@ -234,26 +311,74 @@ def extract_text(result: Any) -> str:
     return ""
 
 
-def _parse_json_candidates(text: str) -> list[Any]:
-    parsed: list[Any] = []
-    stripped = text.strip()
+def unwrap_envelope(raw_text: str) -> tuple[str, Any, list[str]]:
+    """Unwrap SecAgents' {"tool", "status", "data", "warnings", ...} envelope.
+
+    Returns (status, data, warnings). Falls back cleanly if text is not an envelope.
+    """
+    stripped = (raw_text or "").strip()
     if not stripped:
-        return parsed
+        return "empty", None, []
     try:
-        parsed.append(json.loads(stripped))
-        return parsed
+        parsed = json.loads(stripped)
     except Exception:
-        pass
-    for match in re.finditer(r"```(?:json)?\s*([\s\S]*?)```", stripped, re.IGNORECASE):
-        chunk = match.group(1).strip()
-        try:
-            parsed.append(json.loads(chunk))
-        except Exception:
-            continue
-    return parsed
+        return "raw", stripped, []
+    if isinstance(parsed, dict) and "data" in parsed and "status" in parsed and "tool" in parsed:
+        warnings = parsed.get("warnings") if isinstance(parsed.get("warnings"), list) else []
+        return str(parsed.get("status", "ok")), parsed.get("data"), [str(w) for w in warnings]
+    return "ok", parsed, []
 
 
-def _walk_json_metrics(obj: Any, seen_findings: set[str], counts: dict[str, int], risks: list[str]) -> None:
+def save_native_report(fmt: str, raw_response: str, out_dir: Path = REPORTS_DIR) -> Path | None:
+    """Decode and save one generate_report response (md text or base64 binary) into out_dir."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    status, data, warnings = unwrap_envelope(raw_response)
+    for w in warnings:
+        print(f"[warn] generate_report({fmt}): {w}", file=sys.stderr)
+    if status == "error" or data is None:
+        print(f"[warn] generate_report({fmt}) returned error/empty: {str(data)[:200]}", file=sys.stderr)
+        return None
+
+    target = out_dir / f"secagents-report.{fmt}"
+    if fmt == "md":
+        if isinstance(data, dict) and isinstance(data.get("text"), str):
+            target.write_text(data["text"], encoding="utf-8")
+        elif isinstance(data, str):
+            target.write_text(data, encoding="utf-8")
+        else:
+            target.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
+        return target
+
+    if isinstance(data, dict) and isinstance(data.get("content_base64"), str):
+        raw_bytes = base64.b64decode(data["content_base64"])
+        target.write_bytes(raw_bytes)
+        return target
+
+    if fmt == "json":
+        text = data if isinstance(data, str) else json.dumps(data, indent=2, default=str)
+        target.write_text(text, encoding="utf-8")
+        return target
+
+    print(f"[warn] generate_report({fmt}) did not contain content_base64", file=sys.stderr)
+    return None
+
+
+def _stringify(val: Any) -> str:
+    if isinstance(val, str):
+        return val
+    return json.dumps(val, indent=2, default=str)
+
+
+def _walk_structured(
+    obj: Any,
+    seen_findings: set[str],
+    top_findings: list[dict[str, str]],
+    counts: dict[str, int],
+    risks: list[str],
+    owasp_scores: list[float],
+    compliance_gaps: list[str],
+    containment_actions: list[str],
+) -> None:
     if isinstance(obj, dict):
         for key, value in obj.items():
             lk = key.lower()
@@ -263,10 +388,16 @@ def _walk_json_metrics(obj: Any, seen_findings: set[str], counts: dict[str, int]
                     if label in norm:
                         risks.append(label)
                         break
+            elif lk == "overall_score" and isinstance(value, (int, float)) and not isinstance(value, bool):
+                owasp_scores.append(float(value))
             elif lk in {"critical_count", "critical", "num_critical"} and isinstance(value, int) and not isinstance(value, bool):
                 counts["CRITICAL"] = max(counts["CRITICAL"], value)
             elif lk in {"high_count", "high", "num_high"} and isinstance(value, int) and not isinstance(value, bool):
                 counts["HIGH"] = max(counts["HIGH"], value)
+            elif lk in {"medium_count", "medium", "num_medium"} and isinstance(value, int) and not isinstance(value, bool):
+                counts["MEDIUM"] = max(counts["MEDIUM"], value)
+            elif lk in {"low_count", "low", "num_low"} and isinstance(value, int) and not isinstance(value, bool):
+                counts["LOW"] = max(counts["LOW"], value)
             elif lk in {"severity_counts", "by_severity", "counts_by_severity"} and isinstance(value, dict):
                 for sk, sv in value.items():
                     if isinstance(sv, int) and not isinstance(sv, bool):
@@ -275,24 +406,60 @@ def _walk_json_metrics(obj: Any, seen_findings: set[str], counts: dict[str, int]
                             counts[skey] = max(counts[skey], sv)
             elif lk == "severity" and isinstance(value, str):
                 sval = value.strip().upper()
-                if sval in {"CRITICAL", "HIGH"}:
+                if sval in counts:
+                    title = str(
+                        obj.get("title")
+                        or obj.get("name")
+                        or obj.get("rule")
+                        or obj.get("check")
+                        or obj.get("cve")
+                        or obj.get("cve_id")
+                        or obj.get("description")
+                        or obj.get("summary")
+                        or ""
+                    ).strip()
                     finding_id = str(
                         obj.get("id")
                         or obj.get("finding_id")
                         or obj.get("cve")
                         or obj.get("cve_id")
-                        or obj.get("title")
-                        or obj.get("name")
-                        or json.dumps(obj, sort_keys=True)
+                        or title
+                        or json.dumps(obj, sort_keys=True, default=str)
                     )
-                    seen_findings.add(f"{sval}::{finding_id}")
+                    dedup_key = f"{sval}::{finding_id}"
+                    if dedup_key not in seen_findings:
+                        seen_findings.add(dedup_key)
+                        if title:
+                            top_findings.append(
+                                {
+                                    "id": str(obj.get("id") or obj.get("cve") or obj.get("cve_id") or "")[:40],
+                                    "severity": sval,
+                                    "title": title[:160],
+                                }
+                            )
+            elif lk in {"failed_checks", "gaps"} and isinstance(value, list):
+                for item in value:
+                    if isinstance(item, dict) and item.get("title"):
+                        text = str(item["title"]).strip()
+                        if text and text not in compliance_gaps:
+                            compliance_gaps.append(text[:140])
+            elif lk == "actions" and isinstance(value, list):
+                for item in value:
+                    if isinstance(item, dict) and item.get("action"):
+                        text = str(item["action"]).strip()
+                        if text and text not in containment_actions:
+                            containment_actions.append(text[:140])
 
         for value in obj.values():
             if isinstance(value, (dict, list)):
-                _walk_json_metrics(value, seen_findings, counts, risks)
+                _walk_structured(
+                    value, seen_findings, top_findings, counts, risks, owasp_scores, compliance_gaps, containment_actions
+                )
     elif isinstance(obj, list):
         for item in obj:
-            _walk_json_metrics(item, seen_findings, counts, risks)
+            _walk_structured(
+                item, seen_findings, top_findings, counts, risks, owasp_scores, compliance_gaps, containment_actions
+            )
 
 
 def _extract_text_metrics(text: str, counts: dict[str, int], risks: list[str]) -> None:
@@ -304,7 +471,7 @@ def _extract_text_metrics(text: str, counts: dict[str, int], risks: list[str]) -
     if risk_match:
         risks.append(risk_match.group(1).upper())
 
-    for sev in ("CRITICAL", "HIGH"):
+    for sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW"):
         for pattern in (
             rf"\b{sev}\b\s*(?:findings?|issues?|vulnerabilities|cves?)?\s*[:=|*\-]+\s*\**(\d+)\b",
             rf"\**(\d+)\**\s+{sev}\b",
@@ -313,26 +480,50 @@ def _extract_text_metrics(text: str, counts: dict[str, int], risks: list[str]) -
                 counts[sev] = max(counts[sev], int(match.group(1)))
 
 
-def evaluate_findings(payloads: list[str]) -> dict[str, Any]:
-    """Derive overall risk rating, CRITICAL/HIGH counts, and blocking status."""
-    seen_findings: set[str] = set()
-    counts: dict[str, int] = {"CRITICAL": 0, "HIGH": 0}
-    risks: list[str] = []
-
+def extract_cves(payloads: list[str], limit: int = MAX_KEV_LOOKUPS) -> list[str]:
+    """Return up to `limit` unique CVE IDs discovered across assessment outputs."""
+    found: list[str] = []
+    seen: set[str] = set()
     for text in payloads:
-        if not text:
-            continue
-        parsed_any = False
-        for obj in _parse_json_candidates(text):
-            parsed_any = True
-            _walk_json_metrics(obj, seen_findings, counts, risks)
-        if not parsed_any:
-            _extract_text_metrics(text, counts, risks)
+        for match in CVE_RE.finditer(text or ""):
+            cid = match.group(0).upper()
+            if cid not in seen:
+                seen.add(cid)
+                found.append(cid)
+                if len(found) >= limit:
+                    return found
+    return found
 
-    seen_crit = sum(1 for item in seen_findings if item.startswith("CRITICAL::"))
-    seen_high = sum(1 for item in seen_findings if item.startswith("HIGH::"))
-    counts["CRITICAL"] = max(counts["CRITICAL"], seen_crit)
-    counts["HIGH"] = max(counts["HIGH"], seen_high)
+
+def evaluate_findings(payloads: list[str]) -> dict[str, Any]:
+    """Derive normalized risk, counts, top findings, OWASP score, gaps, and gate status."""
+    seen_findings: set[str] = set()
+    top_findings: list[dict[str, str]] = []
+    counts: dict[str, int] = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
+    risks: list[str] = []
+    owasp_scores: list[float] = []
+    compliance_gaps: list[str] = []
+    containment_actions: list[str] = []
+
+    for raw in payloads:
+        if not raw:
+            continue
+        status, data, _ = unwrap_envelope(raw)
+        if status == "error":
+            continue
+        if isinstance(data, (dict, list)):
+            _walk_structured(
+                data, seen_findings, top_findings, counts, risks, owasp_scores, compliance_gaps, containment_actions
+            )
+        else:
+            _extract_text_metrics(str(data), counts, risks)
+
+    for sev in counts:
+        seen_for_sev = sum(1 for item in seen_findings if item.startswith(f"{sev}::"))
+        counts[sev] = max(counts[sev], seen_for_sev)
+
+    top_findings.sort(key=lambda f: SEVERITY_RANK.get(f["severity"], 0), reverse=True)
+    total_findings = sum(counts.values())
 
     if risks:
         overall_risk = max(risks, key=lambda r: SEVERITY_RANK.get(r, 0))
@@ -340,6 +531,10 @@ def evaluate_findings(payloads: list[str]) -> dict[str, Any]:
         overall_risk = "CRITICAL"
     elif counts["HIGH"] > 0:
         overall_risk = "HIGH"
+    elif counts["MEDIUM"] > 0:
+        overall_risk = "MEDIUM"
+    elif counts["LOW"] > 0:
+        overall_risk = "LOW"
     else:
         overall_risk = "UNKNOWN"
 
@@ -348,24 +543,156 @@ def evaluate_findings(payloads: list[str]) -> dict[str, Any]:
         or counts["HIGH"] > 0
         or overall_risk in {"CRITICAL", "HIGH"}
     )
+    has_any = total_findings > 0 or has_blocking
+
     return {
         "overall_risk": overall_risk,
         "critical_count": counts["CRITICAL"],
         "high_count": counts["HIGH"],
+        "medium_count": counts["MEDIUM"],
+        "low_count": counts["LOW"],
+        "total_findings": total_findings,
+        "owasp_score": owasp_scores[0] if owasp_scores else None,
         "has_blocking_findings": has_blocking,
+        "has_any_findings": has_any,
+        "top_findings": top_findings[:15],
+        "compliance_gaps": compliance_gaps[:12],
+        "containment_actions": containment_actions[:12],
     }
 
 
-def write_github_outputs(summary_eval: dict[str, Any], output_path: str | None = None) -> None:
+def _add_slide_bullets(slide: Any, title: str, bullets: list[str], subtitle: str = "") -> None:
+    from pptx.util import Inches, Pt
+
+    title_shape = slide.shapes.title
+    if title_shape is not None:
+        title_shape.text = title
+        for p in title_shape.text_frame.paragraphs:
+            for run in p.runs:
+                run.font.size = Pt(28)
+                run.font.bold = True
+
+    top_in = 1.45
+    if subtitle:
+        sub_box = slide.shapes.add_textbox(Inches(0.7), Inches(1.2), Inches(11.8), Inches(0.5))
+        sub_tf = sub_box.text_frame
+        sub_tf.word_wrap = True
+        sub_p = sub_tf.paragraphs[0]
+        sub_p.text = subtitle
+        sub_p.font.size = Pt(14)
+        top_in = 1.8
+
+    body_box = slide.shapes.add_textbox(Inches(0.7), Inches(top_in), Inches(11.8), Inches(5.0))
+    tf = body_box.text_frame
+    tf.word_wrap = True
+    items = bullets or ["No items reported for this section."]
+    for idx, line in enumerate(items[:12]):
+        p = tf.paragraphs[0] if idx == 0 else tf.add_paragraph()
+        p.text = f"• {line[:220]}"
+        p.font.size = Pt(15)
+        p.space_after = Pt(8)
+
+
+def build_pptx_report(summary: dict[str, Any], sections: dict[str, str], out_path: Path) -> Path | None:
+    """Build a 5-slide executive PPTX presentation from the assessment summary and MCP sections."""
+    try:
+        from pptx import Presentation
+        from pptx.dml.color import RGBColor
+        from pptx.util import Inches, Pt
+    except ImportError:
+        print("[warn] python-pptx is not installed; skipping PPTX generation.", file=sys.stderr)
+        return None
+
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    blank = prs.slide_layouts[5]  # Title Only
+
+    risk = summary.get("overall_risk", "UNKNOWN")
+    risk_color = {
+        "CRITICAL": RGBColor(192, 0, 0),
+        "HIGH": RGBColor(217, 95, 2),
+        "MEDIUM": RGBColor(191, 144, 0),
+        "LOW": RGBColor(34, 139, 34),
+    }.get(risk, RGBColor(80, 90, 110))
+
+    # Slide 1: Cover
+    s1 = prs.slides.add_slide(prs.slide_layouts[0])
+    s1.shapes.title.text = "SecAgents Security Assessment"
+    s1.placeholders[1].text = (
+        f"Repository: {summary.get('repository', 'n/a')}\n"
+        f"Overall Risk: {risk}\n"
+        f"Critical: {summary.get('critical_count', 0)}  |  High: {summary.get('high_count', 0)}  "
+        f"|  Medium: {summary.get('medium_count', 0)}  |  Low: {summary.get('low_count', 0)}\n"
+        f"Commit: {str(summary.get('commit_sha', ''))[:12]}"
+    )
+    badge = s1.shapes.add_textbox(Inches(4.7), Inches(5.8), Inches(4.0), Inches(0.8))
+    badge.fill.solid()
+    badge.fill.fore_color.rgb = risk_color
+    bp = badge.text_frame.paragraphs[0]
+    bp.text = f"RISK RATING: {risk}"
+    bp.font.size = Pt(18)
+    bp.font.bold = True
+    bp.font.color.rgb = RGBColor(255, 255, 255)
+
+    # Slide 2: Executive Summary
+    exec_bullets = [
+        f"Overall Risk Rating: {risk}",
+        f"Total Findings: {summary.get('total_findings', 0)} "
+        f"(Critical: {summary.get('critical_count', 0)}, High: {summary.get('high_count', 0)}, "
+        f"Medium: {summary.get('medium_count', 0)}, Low: {summary.get('low_count', 0)})",
+        f"OWASP AI Posture Score: {summary.get('owasp_score') if summary.get('owasp_score') is not None else 'n/a'}",
+        f"Discovered CVEs: {', '.join(summary.get('cves', [])[:8]) or 'None'}",
+        f"CISA KEV (Actively Exploited): {', '.join(summary.get('kev_hits', [])) or 'None detected'}",
+        f"Generated Reports: {', '.join(f.upper() for f in summary.get('generated_files', [])) or 'n/a'}",
+    ]
+    _add_slide_bullets(prs.slides.add_slide(blank), "Executive Summary", exec_bullets)
+
+    # Slide 3: Top Findings
+    finding_bullets = [
+        f"[{f['severity']}] {f['id'] + ' — ' if f.get('id') else ''}{f['title']}"
+        for f in summary.get("top_findings", [])[:10]
+    ]
+    _add_slide_bullets(prs.slides.add_slide(blank), "Top Security Findings", finding_bullets)
+
+    # Slide 4: Correlation & Critic Review
+    corr_bullets: list[str] = []
+    for label, key in (("Correlation", "correlation"), ("Critic Review", "critic")):
+        _, data, _ = unwrap_envelope(sections.get(key, ""))
+        if data:
+            preview = _stringify(data).replace("\n", " ")[:300]
+            corr_bullets.append(f"{label}: {preview}")
+    _add_slide_bullets(prs.slides.add_slide(blank), "Cross-Signal Correlation & Critic Review", corr_bullets)
+
+    # Slide 5: Compliance Gaps & Containment Proposals
+    action_bullets = [f"Compliance gap: {g}" for g in summary.get("compliance_gaps", [])[:5]]
+    action_bullets += [f"Proposed containment: {a}" for a in summary.get("containment_actions", [])[:6]]
+    _add_slide_bullets(
+        prs.slides.add_slide(blank),
+        "Compliance Gaps & Proposed Containment",
+        action_bullets,
+        subtitle="Containment actions are proposals only — executed manually after human review.",
+    )
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    prs.save(str(out_path))
+    return out_path
+
+
+def write_github_outputs(summary: dict[str, Any], output_path: str | None = None) -> None:
     """Write assessment metrics to GITHUB_OUTPUT when running in GitHub Actions."""
     path = os.environ.get("GITHUB_OUTPUT", "") if output_path is None else output_path
     if not path:
         return
     with open(path, "a", encoding="utf-8") as handle:
-        handle.write(f"overall_risk={summary_eval['overall_risk']}\n")
-        handle.write(f"critical_count={summary_eval['critical_count']}\n")
-        handle.write(f"high_count={summary_eval['high_count']}\n")
-        handle.write(f"has_blocking_findings={'true' if summary_eval['has_blocking_findings'] else 'false'}\n")
+        handle.write(f"overall_risk={summary['overall_risk']}\n")
+        handle.write(f"critical_count={summary['critical_count']}\n")
+        handle.write(f"high_count={summary['high_count']}\n")
+        handle.write(f"medium_count={summary['medium_count']}\n")
+        handle.write(f"low_count={summary['low_count']}\n")
+        handle.write(f"total_findings={summary['total_findings']}\n")
+        handle.write(f"has_blocking_findings={'true' if summary['has_blocking_findings'] else 'false'}\n")
+        handle.write(f"has_any_findings={'true' if summary['has_any_findings'] else 'false'}\n")
 
 
 def _get_streamable_http_client():
@@ -385,7 +712,57 @@ async def _safe_call(session: Any, tool_name: str, args: dict[str, Any], availab
         return extract_text(result)
     except Exception as exc:
         print(f"[warn] Tool '{tool_name}' failed: {exc}", file=sys.stderr)
-        return f"_(Tool `{tool_name}` returned an error: {exc})_"
+        return json.dumps({"tool": tool_name, "status": "error", "data": str(exc), "warnings": []})
+
+
+def render_markdown_report(
+    repo_url: str,
+    summary: dict[str, Any],
+    sections: dict[str, str],
+    native_md_text: str,
+) -> str:
+    gate_badge = (
+        "HUMAN APPROVAL REQUIRED (CRITICAL/HIGH detected)"
+        if summary["has_blocking_findings"]
+        else "PASS (No CRITICAL/HIGH findings)"
+    )
+    report_files = ", ".join(f"`secagents-report.{ext}`" for ext in summary.get("generated_files", [])) or "none"
+    parts = [
+        "# SecAgents Security Assessment Report",
+        "",
+        "| Metric | Value |",
+        "| --- | --- |",
+        f"| Repository | {repo_url or 'n/a'} |",
+        f"| Overall Risk | `{summary['overall_risk']}` |",
+        f"| CRITICAL / HIGH / MEDIUM / LOW | `{summary['critical_count']}` / `{summary['high_count']}` / `{summary['medium_count']}` / `{summary['low_count']}` |",
+        f"| OWASP AI Score | `{summary['owasp_score'] if summary['owasp_score'] is not None else 'n/a'}` |",
+        f"| CISA KEV Hits | `{', '.join(summary.get('kev_hits', [])) or 'None'}` |",
+        f"| Gate Status | {gate_badge} |",
+        f"| Generated Artifacts | {report_files} |",
+        "",
+    ]
+
+    if native_md_text.strip():
+        parts.extend(["## Full Report (SecAgents)", "", native_md_text.strip(), ""])
+
+    for title, key in (
+        ("Executive Summary", "summary"),
+        ("Cross-Signal Correlation", "correlation"),
+        ("Critic Review (Confidence & Verification)", "critic"),
+        ("Compliance Posture", "compliance"),
+        ("Incident Response Playbook", "incident_steps"),
+        ("Proposed Containment Actions", "containment"),
+    ):
+        if key == "summary" and native_md_text.strip():
+            continue
+        status, data, _ = unwrap_envelope(sections.get(key, ""))
+        if status == "error" or not data:
+            continue
+        body = _stringify(data).strip()
+        if body:
+            parts.extend([f"## {title}", "", "```json" if isinstance(data, (dict, list)) else "", body, "```" if isinstance(data, (dict, list)) else "", ""])
+
+    return "\n".join(line for line in parts if line is not None).strip() + "\n"
 
 
 async def _run_session(
@@ -394,14 +771,21 @@ async def _run_session(
     repo_url: str,
     is_private: bool,
     demo_mode: bool,
+    reports_dir: Path = REPORTS_DIR,
 ) -> tuple[dict[str, str], dict[str, Any]]:
     from mcp import ClientSession
 
+    reports_dir.mkdir(parents=True, exist_ok=True)
     client_cm = _get_streamable_http_client()
     try:
         ctx = client_cm(mcp_url, headers=headers, timeout=60, sse_read_timeout=360)
     except TypeError:
         ctx = client_cm(mcp_url, headers=headers)
+
+    sections: dict[str, str] = {}
+    generated_files: list[str] = []
+    kev_hits: list[str] = []
+    native_md_text = ""
 
     async with ctx as streams:
         read, write = streams[0], streams[1]
@@ -415,7 +799,7 @@ async def _run_session(
                 if name:
                     tool_schemas[name] = schema
             available = set(tool_schemas.keys())
-            print(f"[info] Connected to MCP server. Tools available: {len(available)}")
+            print(f"[info] Connected to MCP server. Tools available: {len(available)} -> {sorted(available)}")
 
             if "run_assessment" not in available:
                 raise RuntimeError(f"Tool 'run_assessment' not found. Available tools: {sorted(available)}")
@@ -427,73 +811,84 @@ async def _run_session(
                 demo_mode=demo_mode,
             )
             print(f"[info] Calling run_assessment with argument keys: {sorted(run_args.keys())}")
-            run_text = extract_text(await session.call_tool("run_assessment", run_args))
+            sections["run"] = extract_text(await session.call_tool("run_assessment", run_args))
 
-            summary_text = await _safe_call(session, "get_assessment_summary", {}, available)
-            findings_text = await _safe_call(
-                session,
-                "get_findings",
-                build_findings_args(tool_schemas.get("get_findings")),
-                available,
-            )
-            correlation_text = await _safe_call(session, "get_correlation", {}, available)
-            critic_text = await _safe_call(session, "get_critic_review", {}, available)
-            compliance_text = await _safe_call(session, "get_compliance", {}, available)
+            # Follow-up tools within the same session
+            sections["summary"] = await _safe_call(session, "get_assessment_summary", {}, available)
+            sections["correlation"] = await _safe_call(session, "get_correlation", {}, available)
+            sections["critic"] = await _safe_call(session, "get_critic_review", {}, available)
+            sections["compliance"] = await _safe_call(session, "get_compliance", {}, available)
+            sections["incident_steps"] = await _safe_call(session, "get_incident_steps", {"limit": 50}, available)
+            sections["containment"] = await _safe_call(session, "get_containment_actions", {}, available)
 
-            md_report = await _safe_call(
-                session,
-                "generate_report",
-                build_report_args(tool_schemas.get("generate_report"), "markdown"),
-                available,
-            )
-            json_report = await _safe_call(
-                session,
-                "generate_report",
-                build_report_args(tool_schemas.get("generate_report"), "json"),
-                available,
-            )
+            # Query get_findings across available sections
+            findings_chunks: list[str] = []
+            if "get_findings" in available:
+                for sec in discover_finding_sections(tool_schemas.get("get_findings")):
+                    resp = await _safe_call(session, "get_findings", {"section": sec, "limit": 50}, available)
+                    st_val, data_val, _ = unwrap_envelope(resp)
+                    if st_val != "error" and data_val:
+                        findings_chunks.append(resp)
+            sections["findings"] = "\n".join(findings_chunks)
 
-    sections = {
-        "run": run_text,
-        "summary": summary_text,
-        "findings": findings_text,
-        "correlation": correlation_text,
-        "critic": critic_text,
-        "compliance": compliance_text,
-        "md_report": md_report,
-        "json_report": json_report,
-    }
-    eval_result = evaluate_findings([summary_text, json_report, findings_text, run_text, md_report])
-    return sections, eval_result
+            # Check discovered CVEs against CISA KEV list
+            discovered_cves = extract_cves([sections["run"], sections["summary"], sections["findings"], sections["correlation"]])
+            if "check_known_exploited" in available and discovered_cves:
+                for cve in discovered_cves:
+                    kev_resp = await _safe_call(session, "check_known_exploited", {"id": cve}, available)
+                    _, kev_data, _ = unwrap_envelope(kev_resp)
+                    if isinstance(kev_data, dict):
+                        if kev_data.get("known_exploited") or kev_data.get("in_kev") or kev_data.get("exploited"):
+                            kev_hits.append(cve)
+                    elif isinstance(kev_data, str) and re.search(r"\b(yes|true|listed|actively exploited|on cisa)\b", kev_data, re.I):
+                        if "not on" not in kev_data.lower() and "not listed" not in kev_data.lower():
+                            kev_hits.append(cve)
 
+            # Generate all 5 native SecAgents report formats: md, json, docx, xlsx, pdf
+            if "generate_report" in available:
+                for fmt in NATIVE_REPORT_FORMATS:
+                    rep_args = build_report_args(tool_schemas.get("generate_report"), fmt)
+                    print(f"[info] Calling generate_report({rep_args})...")
+                    rep_resp = await _safe_call(session, "generate_report", rep_args, available)
+                    saved = save_native_report(fmt, rep_resp, out_dir=reports_dir)
+                    if saved is not None:
+                        generated_files.append(fmt)
+                        if fmt == "md":
+                            native_md_text = saved.read_text(encoding="utf-8", errors="ignore")
+                        elif fmt == "json":
+                            sections["json_report"] = saved.read_text(encoding="utf-8", errors="ignore")
 
-def render_markdown_report(repo_url: str, sections: dict[str, str], eval_result: dict[str, Any]) -> str:
-    gate_badge = "ACTION REQUIRED (CRITICAL/HIGH detected)" if eval_result["has_blocking_findings"] else "PASS (No CRITICAL/HIGH findings)"
-    parts = [
-        "# SecAgents Security Assessment Report",
-        "",
-        f"- **Repository:** {repo_url}",
-        f"- **Overall Risk:** `{eval_result['overall_risk']}`",
-        f"- **CRITICAL findings:** `{eval_result['critical_count']}`",
-        f"- **HIGH findings:** `{eval_result['high_count']}`",
-        f"- **Gate Status:** {gate_badge}",
-        "",
+    eval_inputs = [
+        sections.get("summary", ""),
+        sections.get("json_report", ""),
+        sections.get("run", ""),
+        sections.get("compliance", ""),
+        sections.get("containment", ""),
+        *findings_chunks,
     ]
-    ordered = (
-        ("Executive Summary", "summary"),
-        ("Full Generated Report", "md_report"),
-        ("Findings", "findings"),
-        ("Cross-Signal Correlation", "correlation"),
-        ("Critic Review (Confidence & Verification)", "critic"),
-        ("Compliance Posture", "compliance"),
-    )
-    for title, key in ordered:
-        body = sections.get(key, "").strip()
-        if body:
-            parts.extend([f"## {title}", "", body, ""])
-    if not any(sections.get(k, "").strip() for _, k in ordered) and sections.get("run", "").strip():
-        parts.extend(["## Assessment Output", "", sections["run"].strip(), ""])
-    return "\n".join(parts).strip() + "\n"
+    summary = evaluate_findings(eval_inputs)
+    summary["repository"] = os.environ.get("GITHUB_REPOSITORY") or repo_url
+    summary["commit_sha"] = os.environ.get("GITHUB_SHA", "")
+    summary["cves"] = discovered_cves
+    summary["kev_hits"] = kev_hits
+    summary["generated_files"] = list(generated_files)
+
+    # Generate executive PPTX deck
+    pptx_path = build_pptx_report(summary, sections, reports_dir / "secagents-report.pptx")
+    if pptx_path is not None:
+        generated_files.append("pptx")
+        summary["generated_files"] = list(generated_files)
+
+    # Write combined Markdown report (used for GitHub Job Summary + PR comment)
+    combined_md = render_markdown_report(repo_url, summary, sections, native_md_text)
+    (reports_dir / "secagents-report.md").write_text(combined_md, encoding="utf-8")
+    if "md" not in generated_files:
+        generated_files.insert(0, "md")
+        summary["generated_files"] = list(generated_files)
+
+    # Ensure summary JSON is always written for post-approval Jira & Slack steps
+    (reports_dir / "secagents-summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return sections, summary
 
 
 async def run_mcp_assessment() -> int:
@@ -513,13 +908,12 @@ async def run_mcp_assessment() -> int:
     headers = build_headers(api_key=api_key)
 
     last_err: Exception | None = None
-    sections: dict[str, str] | None = None
-    eval_result: dict[str, Any] | None = None
+    summary: dict[str, Any] | None = None
 
     for attempt in range(1, 4):
         try:
             print(f"[info] Connecting to SecAgents MCP ({mcp_url}) — attempt {attempt}/3...")
-            sections, eval_result = await _run_session(mcp_url, headers, repo_url, is_private, demo_mode)
+            _, summary = await _run_session(mcp_url, headers, repo_url, is_private, demo_mode)
             break
         except Exception as exc:
             last_err = exc
@@ -529,33 +923,15 @@ async def run_mcp_assessment() -> int:
                 print(f"[info] Waiting {wait_seconds}s (allowing Render cold start) before retrying...")
                 await asyncio.sleep(wait_seconds)
 
-    if sections is None or eval_result is None:
+    if summary is None:
         raise RuntimeError(f"Failed to complete SecAgents assessment after 3 attempts: {last_err}")
 
-    md_output = render_markdown_report(repo_url, sections, eval_result)
-    Path("secagents-report.md").write_text(md_output, encoding="utf-8")
-
-    json_payload = sections.get("json_report") or sections.get("run") or ""
-    if json_payload.strip():
-        try:
-            parsed = json.loads(json_payload)
-            Path("secagents-report.json").write_text(json.dumps(parsed, indent=2), encoding="utf-8")
-        except Exception:
-            Path("secagents-report.json").write_text(
-                json.dumps({"evaluation": eval_result, "raw": json_payload}, indent=2),
-                encoding="utf-8",
-            )
-    else:
-        Path("secagents-report.json").write_text(
-            json.dumps({"evaluation": eval_result, "summary": sections.get("summary", "")}, indent=2),
-            encoding="utf-8",
-        )
-
-    write_github_outputs(eval_result)
+    write_github_outputs(summary)
     print(
-        f"[info] Assessment complete: risk={eval_result['overall_risk']} "
-        f"critical={eval_result['critical_count']} high={eval_result['high_count']} "
-        f"blocking={eval_result['has_blocking_findings']}"
+        f"[info] Assessment complete: risk={summary['overall_risk']} "
+        f"C={summary['critical_count']} H={summary['high_count']} "
+        f"M={summary['medium_count']} L={summary['low_count']} "
+        f"blocking={summary['has_blocking_findings']} files={summary['generated_files']}"
     )
     return 0
 

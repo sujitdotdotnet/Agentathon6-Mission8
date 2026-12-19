@@ -56,7 +56,7 @@ st.write("Writing test cases by hand is slow, so a model drafts them. But a mode
          "So the model drafts the question and a one-line reason (fast, cheap), and YOU decide whether the agent may approve "
          "(the answer key). Nothing from a model goes into the golden dataset until a person has checked it.")
 
-for key in ("drafts", "saved", "run_rows"):
+for key in ("lab04_drafts", "lab04_saved", "lab04_run_rows"):
     if key not in st.session_state:
         st.session_state[key] = None
 
@@ -76,13 +76,13 @@ if st.button("Draft three questions"):
                 "and one general policy question. Each needs the question and a one-sentence reason.",
                 temperature=0.7, max_tokens=600
             ).cases[:3]
-        st.session_state["drafts"] = [{"input": d.input, "why": d.why} for d in drafts]
-        st.session_state["saved"] = None
-        st.session_state["run_rows"] = None
+        st.session_state["lab04_drafts"] = [{"input": d.input, "why": d.why} for d in drafts]
+        st.session_state["lab04_saved"] = None
+        st.session_state["lab04_run_rows"] = None
     except Exception as error:
         st.error("The model call failed. If it says 429, wait a minute and try again.\n\n" + str(error)[:300])
 
-drafts = st.session_state["drafts"]
+drafts = st.session_state["lab04_drafts"]
 
 # ---------------------------------------------------------------- Step B
 if drafts is not None:
@@ -115,10 +115,10 @@ if drafts is not None:
         handle = open(path, "w", encoding="utf-8")
         json.dump({"about": "Golden cases verified by me.", "goldens": mine}, handle, indent=2)
         handle.close()
-        st.session_state["saved"] = mine
-        st.session_state["run_rows"] = None
+        st.session_state["lab04_saved"] = mine
+        st.session_state["lab04_run_rows"] = None
 
-mine = st.session_state["saved"]
+mine = st.session_state["lab04_saved"]
 if mine is not None:
     if len(mine) == 0:
         st.warning("You left every question out, so nothing was saved. Choose yes or no for at least one.")
@@ -137,13 +137,13 @@ if mine is not None:
                         failed = [name for name, ok, why in checks if not ok]
                         rows.append({"Id": golden["id"], "Result": "PASS" if len(failed) == 0 else "FAIL",
                                      "Question": shorten(golden["input"], 60), "Failed checks": ", ".join(failed)})
-                st.session_state["run_rows"] = rows
+                st.session_state["lab04_run_rows"] = rows
             except Exception as error:
                 st.error("The model call failed. If it says 429, wait a minute and try again.\n\n" + str(error)[:300])
 
-run_rows = st.session_state["run_rows"]
+run_rows = st.session_state["lab04_run_rows"]
 if run_rows is not None:
-    st.dataframe(run_rows, width='stretch', hide_index=True)
+    st.dataframe(run_rows, width="stretch", hide_index=True, alt="Rule check results for your verified synthetic test cases")
     passed = len([row for row in run_rows if row["Result"] == "PASS"])
     if passed == len(run_rows):
         st.success(str(passed) + " of " + str(len(run_rows)) + " of your cases passed")

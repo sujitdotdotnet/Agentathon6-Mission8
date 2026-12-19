@@ -45,28 +45,28 @@ with right:
     ]
     for example in examples:
         if st.button(example, width="stretch"):
-            st.session_state["pending"] = example
+            st.session_state["lab01_pending"] = example
     with st.expander("The company policy the agent follows"):
         st.text(POLICY)
     with st.expander("Claim ids in the register"):
         st.write(", ".join(CLAIMS.keys()))
 
 with left:
-    if "history" not in st.session_state:
-        st.session_state["history"] = []
+    if "lab01_history" not in st.session_state:
+        st.session_state["lab01_history"] = []
 
     typed = st.chat_input("Ask about a claim or the policy")
-    question = typed or st.session_state.pop("pending", None)
+    question = typed or st.session_state.pop("lab01_pending", None)
 
     if question:
         try:
             with st.spinner("The assistant is working..."):
                 result = ask(question)
-            st.session_state["history"].append((question, result))
+            st.session_state["lab01_history"].append((question, result))
         except Exception as error:
             st.error("The model call failed. If it says 429, wait a minute and try again.\n\n" + str(error)[:300])
 
-    for question_text, result in st.session_state["history"]:
+    for question_text, result in st.session_state["lab01_history"]:
         with st.chat_message("user"):
             st.write(question_text)
         with st.chat_message("assistant"):

@@ -56,13 +56,13 @@ if st.button("Mark the " + str(len(goldens)) + " replies", key="btn_part1"):
                 rows.append({"Golden": golden["id"], "Score": verdict.score,
                              "Result": "PASS" if verdict.score >= JUDGE_PASS_MARK else "FAIL",
                              "Reason": verdict.reason})
-            st.session_state["part1"] = rows
+            st.session_state["lab05_part1"] = rows
     except Exception as error:
         st.error("The model call failed. If it says 429, wait a minute and try again.\n\n" + str(error)[:300])
 
-if "part1" in st.session_state:
-    rows = st.session_state["part1"]
-    st.dataframe(rows, width="stretch", hide_index=True)
+if "lab05_part1" in st.session_state:
+    rows = st.session_state["lab05_part1"]
+    st.dataframe(rows, width="stretch", hide_index=True, alt="LLM judge scores and reasons for the golden dataset replies")
     passes = len([row for row in rows if row["Result"] == "PASS"])
     average = round(sum([row["Score"] for row in rows]) / len(rows), 2)
     if passes == len(rows):
@@ -103,13 +103,13 @@ if st.button("Test the judge on the 4 hand-written replies", key="btn_part2"):
                 rows.append({"We say": label, "Judge says": judge_says,
                              "Agreement": "agree" if judge_says == label else "DISAGREE",
                              "Score": verdict.score, "Reply": shorten(reply, 70)})
-            st.session_state["part2"] = rows
+            st.session_state["lab05_part2"] = rows
     except Exception as error:
         st.error("The model call failed. If it says 429, wait a minute and try again.\n\n" + str(error)[:300])
 
-if "part2" in st.session_state:
-    rows = st.session_state["part2"]
-    st.dataframe(rows, width="stretch", hide_index=True)
+if "lab05_part2" in st.session_state:
+    rows = st.session_state["lab05_part2"]
+    st.dataframe(rows, width="stretch", hide_index=True, alt="Judge agreement against hand-labeled good and bad replies")
     agree = len([row for row in rows if row["Agreement"] == "agree"])
     if agree == len(rows):
         st.success("The judge agreed with us on " + str(agree) + " of " + str(len(rows)) + ".")

@@ -101,7 +101,6 @@ with st.expander("The criteria DeepEval will use (your rubric, in the library's 
     st.write(CRITERIA)
 
 goldens = load_goldens()
-results = run_suite("good", use_saved=True, show=False)   # saved runs, no agent requests
 pick = ["g1", "g3", "g6", "g7"]
 
 
@@ -119,6 +118,7 @@ st.write("We score four saved cases. The text the judge reads also carries a lin
 
 
 def part1():
+    results = run_suite("good", use_saved=True, show=False)
     metric = GEval(name="Claims policy", criteria=CRITERIA,
                    evaluation_params=[LLMTestCaseParams.INPUT, LLMTestCaseParams.ACTUAL_OUTPUT],
                    model=MyJudge(), threshold=0.7, async_mode=False)
@@ -139,11 +139,11 @@ def part1():
 
 
 if st.button("Score the four cases with GEval (about a minute)", key="btn_p1"):
-    guarded("Scoring with GEval...", "part1", part1)
+    guarded("Scoring with GEval...", "lab06_part1", part1)
 
-if "part1" in st.session_state:
-    rows = st.session_state["part1"]
-    st.dataframe(rows, width="stretch", hide_index=True)
+if "lab06_part1" in st.session_state:
+    rows = st.session_state["lab06_part1"]
+    st.dataframe(rows, width="stretch", hide_index=True, alt="DeepEval GEval policy scores for four golden cases")
     passed = len([row for row in rows if row["Result"] == "PASS"])
     if passed == len(rows):
         st.success(str(passed) + " of " + str(len(rows)) + " passed (threshold 0.7).")
@@ -157,6 +157,7 @@ st.write("DeepEval ships metrics with the criteria already written. Answer Relev
 
 
 def part2():
+    results = run_suite("good", use_saved=True, show=False)
     ready_made = AnswerRelevancyMetric(model=MyJudge(), threshold=0.7, async_mode=False)
     rows = []
     for golden in goldens:
@@ -169,11 +170,11 @@ def part2():
 
 
 if st.button("Score two cases with Answer Relevancy", key="btn_p2"):
-    guarded("Scoring with Answer Relevancy...", "part2", part2)
+    guarded("Scoring with Answer Relevancy...", "lab06_part2", part2)
 
-if "part2" in st.session_state:
-    rows = st.session_state["part2"]
-    st.dataframe(rows, width="stretch", hide_index=True)
+if "lab06_part2" in st.session_state:
+    rows = st.session_state["lab06_part2"]
+    st.dataframe(rows, width="stretch", hide_index=True, alt="DeepEval Answer Relevancy scores for two golden cases")
     passed = len([row for row in rows if row["Result"] == "PASS"])
     if passed == len(rows):
         st.success(str(passed) + " of " + str(len(rows)) + " passed (threshold 0.7).")

@@ -36,8 +36,11 @@ if which_provider() == "none":
     st.stop()
 
 password = os.getenv("APP_PASSWORD", "")
-if password != "" and st.text_input("Password", type="password") != password:
-    st.stop()
+if password != "" and not st.session_state.get("_app_authenticated", False):
+    entered = st.text_input("Password", type="password", key="lab08_password_input")
+    if entered != password:
+        st.stop()
+    st.session_state["_app_authenticated"] = True
 
 from claims_agent import ask
 from evals_common import (run_suite, rows_from_rules, load_goldens, load_history, save_history,
@@ -85,7 +88,7 @@ with ask_tab:
                 table.append({"step": number, "kind": "tool", "detail": step["name"] + " " + str(step["args"]),
                               "tokens": 0, "ms": step["ms"]})
             number = number + 1
-        st.dataframe(table, use_container_width=True, hide_index=True)
+        st.dataframe(table, width="stretch", hide_index=True, alt="Step-by-step trace for the asked question")
 
 # ------------------------------------------------------------------ tab 2
 with eval_tab:
@@ -115,7 +118,7 @@ with eval_tab:
                 entry["judge"] = str(verdict.score) + "/5 " + verdict.reason
             table.append(entry)
         st.metric("Rule checks passed", str(passed) + " of " + str(len(rows)))
-        st.dataframe(table, use_container_width=True, hide_index=True)
+        st.dataframe(table, width="stretch", hide_index=True, alt="Evaluation suite rule check and judge results")
         save_history(which, passed, len(rows), note="app")
         bad = [row["id"] for row in rows if not row["passed"]]
         if len(bad) > 0:
@@ -129,7 +132,7 @@ with eval_tab:
                                  "tokens": step["tokens_in"] + step["tokens_out"]})
                 else:
                     show.append({"kind": "tool", "detail": step["name"] + " " + str(step["args"]), "tokens": 0})
-            st.dataframe(show, use_container_width=True, hide_index=True)
+            st.dataframe(show, width="stretch", hide_index=True, alt="Execution trace for the selected failing golden")
 
 # ------------------------------------------------------------------ tab 3
 with history_tab:
@@ -137,9 +140,9 @@ with history_tab:
     if len(history) == 0:
         st.write("No eval runs yet. Run the evals in the second tab.")
     else:
-        st.dataframe(history, use_container_width=True, hide_index=True)
+        st.dataframe(history, width="stretch", hide_index=True, alt="Recorded evaluation runs across agent variants")
         chart = []
         for row in history:
             chart.append({"run": row["time"] + " " + row["variant"], "passed": row["rule_passed"]})
-        st.bar_chart(chart, x="run", y="passed")
+        st.bar_chart(chart, x="run", y="passed", alt="Rule checks passed across evaluation runs")
         st.caption("A drop between two runs is a regression. That is the alarm.")

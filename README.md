@@ -53,14 +53,20 @@ without a reason.
 | 7 | `07_regression_and_tracing.py` | Look inside a run (trace), change one sentence of the prompt, watch the metrics fall, find the cause, fix, run again |
 | 8 | `08_capstone_evaluation_app.py` | A Streamlit app that brings it together |
 
-Steps 1 to 8 are Streamlit apps: run each with `uv run streamlit run <file>`. Only the setup check
+Steps 1 to 8 are Streamlit apps. You can open **all of them together** from one hub page (with sidebar navigation and links from 01 to 08):
+
+```powershell
+uv run streamlit run streamlit_app.py
+```
+
+Each lab still runs standalone with `uv run streamlit run <file>`. Only the setup check
 (`uv run 00_setup_check.py`) runs in the terminal.
 
 ## Capstone: put the app on the internet (free)
 
 1. Put this folder in a GitHub repository. `.gitignore` keeps `.env` out; check that it is not there.
 2. Go to https://share.streamlit.io, choose **Create app**, pick the repository and
-   `08_capstone_evaluation_app.py`.
+   `streamlit_app.py` (to publish all labs 01–08) or `08_capstone_evaluation_app.py` (capstone only).
 3. Under **Advanced settings**, **Secrets**, paste:
 
 ```toml

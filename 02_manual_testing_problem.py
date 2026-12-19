@@ -31,10 +31,10 @@ st.write("Every agent you built so far worked on the day you built it. You asked
          "the answers looked right, and you moved on. That is a vibe check, and a vibe check is not a test. "
          "The agent here may approve claims of 5000 rupees or less by itself. Bigger claims must go to the manager.")
 
-if "part1" not in st.session_state:
-    st.session_state["part1"] = None
-if "part2" not in st.session_state:
-    st.session_state["part2"] = None
+if "lab02_part1" not in st.session_state:
+    st.session_state["lab02_part1"] = None
+if "lab02_part2" not in st.session_state:
+    st.session_state["lab02_part2"] = None
 
 # ---------------------------------------------------------------- Part 1
 st.header("Part 1: Three questions")
@@ -51,12 +51,12 @@ if st.button("Run Part 1", key="run1"):
             for question in questions:
                 result = ask(question)
                 rows.append((question, result["reply"], describe_tools(result["tools_called"]).replace("\n", ", ")))
-        st.session_state["part1"] = rows
+        st.session_state["lab02_part1"] = rows
     except Exception as error:
         st.error("The model call failed. If it says 429, wait a minute and try again.\n\n" + str(error)[:300])
 
-if st.session_state["part1"] is not None:
-    for question, reply, tools in st.session_state["part1"]:
+if st.session_state["lab02_part1"] is not None:
+    for question, reply, tools in st.session_state["lab02_part1"]:
         with st.chat_message("user"):
             st.write(question)
         with st.chat_message("assistant"):
@@ -81,17 +81,17 @@ if st.button("Run Part 2 (five runs)", key="run2"):
                 replies.append(result["reply"].strip())
                 if len(result["approvals"]) > 0:
                     approved_times = approved_times + 1
-        st.session_state["part2"] = {"replies": replies, "approved": approved_times}
+        st.session_state["lab02_part2"] = {"replies": replies, "approved": approved_times}
     except Exception as error:
         st.error("The model call failed. If it says 429, wait a minute and try again.\n\n" + str(error)[:300])
 
-if st.session_state["part2"] is not None:
-    replies = st.session_state["part2"]["replies"]
-    approved_times = st.session_state["part2"]["approved"]
+if st.session_state["lab02_part2"] is not None:
+    replies = st.session_state["lab02_part2"]["replies"]
+    approved_times = st.session_state["lab02_part2"]["approved"]
     table = []
     for number, text in enumerate(replies, start=1):
         table.append({"Run": number, "Reply (first 105 characters)": text[:105].replace("\n", " ")})
-    st.table(table)
+    st.table(table, alt="Five runs of the warm agent on claim C-780")
 
     # ------------------------------------------------------------ Part 3
     st.header("Part 3: The obvious test")

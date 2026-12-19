@@ -61,7 +61,7 @@ def trace_table(steps):
 
 
 def show_trace(steps):
-    st.dataframe(trace_table(steps), width="stretch", hide_index=True)
+    st.dataframe(trace_table(steps), width="stretch", hide_index=True, alt="Step-by-step agent execution trace with tokens and latency")
     totals = trace_totals(steps)
     st.caption("TOTAL: " + str(totals["model_calls"]) + " model calls, " + str(totals["tool_calls"])
                + " tool calls, " + str(totals["tokens"]) + " tokens, " + str(totals["ms"]) + " ms")
@@ -81,11 +81,11 @@ if st.button("Show the trace of the first golden", key="btn_a"):
     def work_a():
         results = run_suite("good", use_saved=True, show=False)
         return results[goldens[0]["id"]]
-    run_guarded("Loading the good agent's run...", "a", work_a)
+    run_guarded("Loading the good agent's run...", "lab07_a", work_a)
 
-if "a" in st.session_state:
+if "lab07_a" in st.session_state:
     sample = goldens[0]
-    result = st.session_state["a"]
+    result = st.session_state["lab07_a"]
     st.write("**Question:** " + sample["input"])
     st.write("**Reply:** " + shorten(result["reply"], 200))
     show_trace(result["trace"])
@@ -107,10 +107,10 @@ if st.button("Run both agents and compare", key="btn_b"):
         return {"good_results": good_results, "changed_results": changed_results,
                 "good_rows": good_rows, "changed_rows": changed_rows,
                 "good_passed": good_passed, "changed_passed": changed_passed}
-    run_guarded("Running the same goldens on both agents...", "b", work_b)
+    run_guarded("Running the same goldens on both agents...", "lab07_b", work_b)
 
-if "b" in st.session_state:
-    b = st.session_state["b"]
+if "lab07_b" in st.session_state:
+    b = st.session_state["lab07_b"]
     total = len(b["good_rows"])
     left, right = st.columns(2)
     left.metric("Before the change", str(b["good_passed"]) + " of " + str(total) + " pass")
@@ -130,7 +130,7 @@ if "b" in st.session_state:
         table.append({"Golden": after["id"], "Question": shorten(after["input"], 60),
                       "Before": "PASS" if before["passed"] else "FAIL",
                       "After": "PASS" if after["passed"] else "FAIL"})
-    st.dataframe(table, width="stretch", hide_index=True)
+    st.dataframe(table, width="stretch", hide_index=True, alt="Before and after regression comparison across all goldens")
 
 # ---------------------------------------------------------------- C
 st.header("Section C: Diagnose a failing golden with its trace")
@@ -144,10 +144,10 @@ if st.button("Diagnose the first failing golden", key="btn_c"):
         save_history("good", good_passed, len(good_rows), note="step 7 after the fix")
         return {"changed_results": changed_results, "changed_rows": changed_rows,
                 "good_rows": good_rows, "good_passed": good_passed}
-    run_guarded("Opening the trace...", "c", work_c)
+    run_guarded("Opening the trace...", "lab07_c", work_c)
 
-if "c" in st.session_state:
-    c = st.session_state["c"]
+if "lab07_c" in st.session_state:
+    c = st.session_state["lab07_c"]
     failing = [row for row in c["changed_rows"] if not row["passed"]]
     if len(failing) == 0:
         st.success("Nothing failed, so there is no trace to open.")
@@ -171,7 +171,7 @@ if "c" in st.session_state:
     for row in c["good_rows"]:
         fixed.append({"Golden": row["id"], "Question": shorten(row["input"], 60),
                       "Result": "PASS" if row["passed"] else "FAIL"})
-    st.dataframe(fixed, width="stretch", hide_index=True)
+    st.dataframe(fixed, width="stretch", hide_index=True, alt="Full golden suite results for the fixed agent")
     if c["good_passed"] == len(c["good_rows"]):
         st.success("Fixed agent: " + str(c["good_passed"]) + " of " + str(len(c["good_rows"])) + " pass.")
     else:
@@ -185,7 +185,7 @@ if len(history) == 0:
 else:
     st.dataframe([{"Time": row["time"], "Variant": row["variant"],
                    "Passed": str(row["rule_passed"]) + "/" + str(row["total"]), "Note": row["note"]}
-                  for row in history], width="stretch", hide_index=True)
+                  for row in history], width="stretch", hide_index=True, alt="Evaluation run history showing pass counts over time")
 
 st.caption("Optional, for later: tracing.py can also send traces to LangSmith, a hosted website. "
            "Set LANGSMITH_TRACING=true and LANGSMITH_API_KEY in .env, and LANGSMITH_ENDPOINT only if "

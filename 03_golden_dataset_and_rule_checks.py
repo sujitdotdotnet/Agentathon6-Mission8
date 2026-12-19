@@ -52,8 +52,8 @@ for golden in goldens[2:4] + goldens[6:7]:
     st.markdown("**" + golden["id"] + ":** " + golden["input"])
     st.caption("why: " + golden["why"])
 
-if "rows" not in st.session_state:
-    st.session_state["rows"] = None
+if "lab03_rows" not in st.session_state:
+    st.session_state["lab03_rows"] = None
 
 st.subheader("Run the checks")
 st.write("This runs the agent on all " + str(len(goldens)) + " questions. It can take two to three minutes.")
@@ -69,11 +69,11 @@ if st.button("Run all goldens"):
                 if row["passed"]:
                     passed = passed + 1
             save_history("good", passed, len(rows), note="step 3")
-        st.session_state["rows"] = rows
+        st.session_state["lab03_rows"] = rows
     except Exception as error:
         st.error("The model call failed. If it says 429, wait a minute and try again.\n\n" + str(error)[:300])
 
-rows = st.session_state["rows"]
+rows = st.session_state["lab03_rows"]
 if rows is not None:
     st.subheader("Rule checks: the good agent")
     table = []
@@ -84,7 +84,7 @@ if rows is not None:
             passed = passed + 1
         table.append({"Id": row["id"], "Result": "PASS" if row["passed"] else "FAIL",
                       "Question": shorten(row["input"], 60), "Failed checks": ", ".join(failed)})
-    st.dataframe(table, width='stretch', hide_index=True)
+    st.dataframe(table, width="stretch", hide_index=True, alt="Rule check pass and fail results for the good agent")
 
     if passed == len(rows):
         st.success(str(passed) + " of " + str(len(rows)) + " goldens passed every rule check")

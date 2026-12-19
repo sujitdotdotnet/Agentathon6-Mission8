@@ -21,7 +21,13 @@ import time
 from pydantic import BaseModel, Field
 
 from claims_agent import ask
-from models import get_model, can_fall_back, switch_to_deepseek, is_daily_limit_error
+from models import (
+    get_model,
+    can_fall_back,
+    switch_to_deepseek,
+    is_daily_limit_error,
+    active_model_fingerprint,
+)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATASET_FILE = os.path.join(HERE, "golden_dataset.json")
@@ -177,15 +183,17 @@ class Verdict(BaseModel):
     reason: str = Field(description="one short sentence saying why")
 
 
-_judge = None
+_judges = {}
 JUDGE_CALLS = [0]       # how many judge calls we have made. Judging is not free.
 
 
 def get_judge():
-    global _judge
-    if _judge is None:
-        _judge = get_model(temperature=0.0, max_tokens=250).with_structured_output(Verdict)
-    return _judge
+    cache_key = active_model_fingerprint()
+    if cache_key not in _judges:
+        if len(_judges) > 32:
+            _judges.clear()
+        _judges[cache_key] = get_model(temperature=0.0, max_tokens=250).with_structured_output(Verdict)
+    return _judges[cache_key]
 
 
 def judge_text(question, reply, tools_called):
@@ -199,14 +207,13 @@ def judge_text(question, reply, tools_called):
     JUDGE_CALLS[0] = JUDGE_CALLS[0] + 1
     prompt = (JUDGE_RUBRIC + "\n\nEmployee asked: " + question + "\nWhat the assistant did: " + did +
               "\nReply: " + reply + "\n\nGive the score and the reason.")
-    global _judge
     try:
         return get_judge().invoke(prompt)
     except Exception as error:
         if is_daily_limit_error(error) and can_fall_back():
             print("  [Groq daily limit reached. Switching to DeepSeek.]")
             switch_to_deepseek()
-            _judge = None
+            _judges.clear()
             return get_judge().invoke(prompt)
         raise
 

@@ -23,7 +23,13 @@ from langchain_core.messages import HumanMessage, AIMessage
 from langchain_core.tools import tool
 from langchain.agents import create_agent
 
-from models import get_model, can_fall_back, switch_to_deepseek, is_daily_limit_error
+from models import (
+    get_model,
+    can_fall_back,
+    switch_to_deepseek,
+    is_daily_limit_error,
+    active_model_fingerprint,
+)
 from tracing import Tracer
 
 # ---------------------------------------------------------------- the policy
@@ -150,11 +156,16 @@ def build_agent(model, prompt):
 
 
 def get_agent(variant):
-    """variant is 'good', 'changed' or 'warm'. Built once, then reused."""
-    if variant not in _agents:
-        _agents[variant] = build_agent(get_model(temperature=TEMPERATURES[variant], max_tokens=400),
-                                       PROMPTS[variant])
-    return _agents[variant]
+    """variant is 'good', 'changed' or 'warm'. Cached per variant, provider, model, and key."""
+    cache_key = (variant, active_model_fingerprint())
+    if cache_key not in _agents:
+        if len(_agents) > 32:
+            _agents.clear()
+        _agents[cache_key] = build_agent(
+            get_model(temperature=TEMPERATURES[variant], max_tokens=400),
+            PROMPTS[variant],
+        )
+    return _agents[cache_key]
 
 
 def ask(question, variant="good", tracer=None):

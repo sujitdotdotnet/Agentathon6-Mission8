@@ -32,7 +32,7 @@ except Exception:
 from models import which_provider
 
 if which_provider() == "none":
-    st.error("No API key found. Put GROQ_API_KEY in .env (laptop) or in Secrets (cloud).")
+    st.error("No API key found for the selected provider. Paste your API key in the left sidebar, or add it to .env / Secrets.")
     st.stop()
 
 password = os.getenv("APP_PASSWORD", "")

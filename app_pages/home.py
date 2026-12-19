@@ -12,8 +12,8 @@ st.caption("All labs (01 to 08) in one place. Running on: " + which_provider())
 
 if which_provider() == "none":
     st.warning(
-        "No API key found. Put GROQ_API_KEY or DEEPSEEK_API_KEY in .env (local) "
-        "or Secrets (cloud)."
+        "No API key found for the selected provider. Paste your API key in the "
+        "left sidebar, or add it to .env / Secrets."
     )
 
 st.write(

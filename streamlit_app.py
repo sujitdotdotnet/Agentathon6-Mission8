@@ -13,10 +13,18 @@ import os
 import streamlit as st
 
 from app_pages.catalog import LABS
+from app_pages.sidebar import render_llm_sidebar
 
 # On Streamlit Cloud there is no .env file. Keys are typed into the app's Secrets box.
 try:
-    for name in ("GROQ_API_KEY", "DEEPSEEK_API_KEY", "APP_PASSWORD"):
+    for name in (
+        "GROQ_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "APP_PASSWORD",
+    ):
         if name in st.secrets:
             os.environ[name] = st.secrets[name]
 except Exception:
@@ -59,4 +67,5 @@ page = st.navigation(
     position="sidebar",
     expanded=True,
 )
+render_llm_sidebar()
 page.run()

@@ -51,7 +51,7 @@ from evals_common import load_goldens, run_suite, shorten
 from models import invoke_with_fallback, which_provider
 
 if which_provider() == "none":
-    st.error("No API key found. Put GROQ_API_KEY in the .env file, then run 00_setup_check.py.")
+    st.error("No API key found for the selected provider. Paste your API key in the left sidebar, or add it to .env / Secrets.")
     st.stop()
 
 CALLS = [0]

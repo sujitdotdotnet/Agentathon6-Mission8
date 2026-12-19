@@ -37,7 +37,7 @@ from models import invoke_with_fallback, which_provider
 st.set_page_config(page_title="Lab 04: Synthetic golden dataset", layout="wide")
 
 if which_provider() == "none":
-    st.error("No API key found. Put GROQ_API_KEY in the .env file, then run 00_setup_check.py.")
+    st.error("No API key found for the selected provider. Paste your API key in the left sidebar, or add it to .env / Secrets.")
     st.stop()
 
 

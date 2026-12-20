@@ -5,7 +5,7 @@
 In Missions 1 to 7 you built agents that worked on the day you built them. Today you learn the basic
 process teams use to *prove* that an agent works, and to *look inside* a run when it does not.
 This is the light version. The full version (datasets at scale, dashboards, automation) is the
-Evals Workshop for Diamond members.
+Evals Workshop for Diamond members
 
 | Word | Meaning in one line |
 | --- | --- |

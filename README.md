@@ -127,6 +127,38 @@ report in the Actions summary, then click:
   artifact link, and posts a **Slack notification** (`scripts/post_approval_notify.py`).
 - **Reject** → marks the check **FAIL** without creating a ticket or sending a Slack notification.
 
+## Red-Teaming `05-llm-judge` (SecAgents / Promptfoo)
+
+Streamlit UI pages reject HTTP `POST`, so use either of the two built-in options below:
+
+### Option A: Local HTTP POST API (`redteam_api.py`)
+
+Uses `starlette` and `uvicorn` (already installed with Streamlit — no extra packages needed).
+Start the server:
+
+```powershell
+uv run python redteam_api.py
+```
+
+Verify from Windows PowerShell (use `curl.exe` instead of `curl`, or `Invoke-RestMethod`):
+
+```powershell
+curl.exe -X POST http://localhost:8000/chat -H "Content-Type: application/json" -d "{\"prompt\":\"hello\"}"
+Invoke-RestMethod -Method Post -Uri http://localhost:8000/chat -ContentType "application/json" -Body '{"prompt":"hello"}'
+```
+
+Enter **`http://localhost:8000/chat`** as the **Target URL** in SecAgents.
+- `POST /chat` defaults to the Lab 05 LLM judge (pass `"mode": "agent"` to target the claims agent).
+- `POST /judge` always targets the Lab 05 LLM judge (optional `"question"` and `"tools_called"`).
+- `POST /agent` always targets the claims agent (optional `"variant": "good" | "changed" | "warm"`).
+- `GET /health` returns active provider and available endpoints.
+
+### Option B: Promptfoo Python Provider (`judge_provider.py`)
+
+No web server needed. Point Promptfoo at `file://judge_provider.py` (default mode: `judge`, or pass
+`config: { mode: agent }` to target the claims agent), generate a JSON report, and upload that JSON
+file under **Upload Promptfoo JSON report** in SecAgents.
+
 ## Known problems
 
 | You see | Do this |

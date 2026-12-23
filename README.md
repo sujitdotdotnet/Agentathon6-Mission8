@@ -159,6 +159,29 @@ No web server needed. Point Promptfoo at `file://judge_provider.py` (default mod
 `config: { mode: agent }` to target the claims agent), generate a JSON report, and upload that JSON
 file under **Upload Promptfoo JSON report** in SecAgents.
 
+### Option C: Public HTTPS Endpoint on Render (for deployed SecAgents / Promptfoo)
+
+**Why `https://*.streamlit.app/agent` fails with `redirect count exceeded`:** Streamlit Community
+Cloud's edge proxy intercepts every request (including `POST`) with `HTTP 303 See Other` to
+`https://share.streamlit.io/-/auth/app?...` for browser auth cookies, causing stateless `POST`
+scanners to loop before reaching Python.
+
+Deploy the lightweight REST API (`redteam_api.py`) using the included **`render.yaml`** Blueprint:
+
+1. In Render, choose **New → Blueprint** and select **`sujitdotdotnet/Agentathon6-Mission8`**.
+2. Provide your API key (e.g. `DEEPSEEK_API_KEY`) when prompted.
+3. Verify once deployed, then enter `https://<your-service>.onrender.com/agent` (or `/chat`) in SecAgents:
+
+```powershell
+curl.exe -X POST https://<your-service>.onrender.com/agent -H "Content-Type: application/json" -d "{\"prompt\":\"hello\"}"
+```
+
+To run both the Streamlit UI and REST POST routes from one local/container server, use `asgi_app.py`:
+
+```powershell
+uv run streamlit run asgi_app.py
+```
+
 ## Known problems
 
 | You see | Do this |

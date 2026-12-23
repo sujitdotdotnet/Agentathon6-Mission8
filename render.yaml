@@ -1,0 +1,26 @@
+# One-click deploy on Render: New > Blueprint > select Agentathon6-Mission8.
+# Render prompts for each key marked sync: false. Leave any blank you don't need.
+# Once deployed, point SecAgents / Promptfoo at:
+#   https://<your-render-service>.onrender.com/agent   (claims agent)
+#   https://<your-render-service>.onrender.com/chat    (Lab 05 LLM judge, default)
+services:
+  - type: web
+    name: agentathon6-mission8-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements-api.txt
+    startCommand: uvicorn redteam_api:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: DEEPSEEK_API_KEY
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false

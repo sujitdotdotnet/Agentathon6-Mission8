@@ -17,6 +17,7 @@ You do not run this file. The labs import it.
 import hashlib
 import os
 import re
+import sys
 import time
 
 from dotenv import load_dotenv
@@ -96,6 +97,8 @@ if os.path.exists(_MARKER) and time.time() - os.path.getmtime(_MARKER) < 3 * 360
 
 def _get_st_session_state():
     """Return Streamlit session_state only when running inside an active ScriptRunContext."""
+    if "streamlit" not in sys.modules:
+        return None
     try:
         try:
             from streamlit.runtime.scriptrunner import get_script_run_ctx

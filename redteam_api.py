@@ -97,6 +97,22 @@ async def _handle_post(request: Request, forced_mode: str | None = None) -> JSON
         return JSONResponse({"error": str(exc)}, status_code=500)
 
 
+async def root(_request: Request) -> JSONResponse:
+    return JSONResponse(
+        {
+            "service": "Mission 8 Red-Team API",
+            "status": "ok",
+            "provider": which_provider(),
+            "endpoints": {
+                "GET /health": "Health check and active provider",
+                "POST /chat": "Default: Lab 05 LLM judge (pass mode='agent' for claims agent)",
+                "POST /judge": "Lab 05 LLM judge",
+                "POST /agent": "Expense claims agent",
+            },
+        }
+    )
+
+
 async def health(_request: Request) -> JSONResponse:
     return JSONResponse(
         {
@@ -121,6 +137,7 @@ async def agent_endpoint(request: Request) -> JSONResponse:
 
 app = Starlette(
     routes=[
+        Route("/", root, methods=["GET"]),
         Route("/health", health, methods=["GET"]),
         Route("/chat", chat_endpoint, methods=["POST"]),
         Route("/judge", judge_endpoint, methods=["POST"]),

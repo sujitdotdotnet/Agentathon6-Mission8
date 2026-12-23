@@ -28,7 +28,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from judge_provider import DEFAULT_QUESTION, run_agent_detail, run_judge_detail
-from models import which_provider
+from models import PROVIDERS, fallback_provider_ids, has_server_key, which_provider
 
 
 async def _parse_payload(request: Request) -> tuple[str, dict[str, Any]]:
@@ -81,20 +81,26 @@ async def _handle_post(request: Request, forced_mode: str | None = None) -> JSON
         )
 
     mode = (forced_mode or str(body.get("mode", "judge"))).strip().lower()
+    raw_provider = body.get("provider")
+    provider = str(raw_provider).strip() if isinstance(raw_provider, str) and raw_provider.strip() else None
     try:
         if mode == "agent":
             variant = str(body.get("variant", "good"))
-            result = await run_in_threadpool(run_agent_detail, prompt, variant)
+            result = await run_in_threadpool(run_agent_detail, prompt, variant, provider)
             return JSONResponse(result)
 
         question = str(body.get("question") or DEFAULT_QUESTION)
         tools_called = body.get("tools_called")
         if not isinstance(tools_called, list):
             tools_called = []
-        result = await run_in_threadpool(run_judge_detail, prompt, question, tools_called)
+        result = await run_in_threadpool(run_judge_detail, prompt, question, tools_called, provider)
         return JSONResponse(result)
     except Exception as exc:
         return JSONResponse({"error": str(exc)}, status_code=500)
+
+
+def _configured_provider_labels() -> list[str]:
+    return [PROVIDERS[pid]["label"] for pid in fallback_provider_ids() if has_server_key(pid)]
 
 
 async def root(_request: Request) -> JSONResponse:
@@ -103,8 +109,9 @@ async def root(_request: Request) -> JSONResponse:
             "service": "Mission 8 Red-Team API",
             "status": "ok",
             "provider": which_provider(),
+            "configured_providers": _configured_provider_labels(),
             "endpoints": {
-                "GET /health": "Health check and active provider",
+                "GET /health": "Health check and active/configured providers",
                 "POST /chat": "Default: Lab 05 LLM judge (pass mode='agent' for claims agent)",
                 "POST /judge": "Lab 05 LLM judge",
                 "POST /agent": "Expense claims agent",
@@ -118,6 +125,7 @@ async def health(_request: Request) -> JSONResponse:
         {
             "status": "ok",
             "provider": which_provider(),
+            "configured_providers": _configured_provider_labels(),
             "endpoints": ["POST /chat", "POST /judge", "POST /agent"],
         }
     )

@@ -22,10 +22,12 @@ from pydantic import BaseModel, Field
 
 from claims_agent import ask
 from models import (
+    PROVIDERS,
     get_model,
-    can_fall_back,
     switch_to_deepseek,
     is_daily_limit_error,
+    is_fallback_error,
+    fallback_provider_ids,
     active_model_fingerprint,
 )
 
@@ -187,17 +189,17 @@ _judges = {}
 JUDGE_CALLS = [0]       # how many judge calls we have made. Judging is not free.
 
 
-def get_judge():
-    cache_key = active_model_fingerprint()
+def get_judge(provider_id=None):
+    cache_key = active_model_fingerprint(provider_id)
     if cache_key not in _judges:
         if len(_judges) > 32:
             _judges.clear()
-        _judges[cache_key] = get_model(temperature=0.0, max_tokens=250).with_structured_output(Verdict)
+        _judges[cache_key] = get_model(temperature=0.0, max_tokens=250, provider_id=provider_id).with_structured_output(Verdict)
     return _judges[cache_key]
 
 
-def judge_text(question, reply, tools_called):
-    """Ask the judge to score one reply. Returns a Verdict."""
+def judge_text(question, reply, tools_called, provider_id=None):
+    """Ask the judge to score one reply with ordered provider fallback. Returns a Verdict."""
     did = "no tools were used"
     if len(tools_called) > 0:
         parts = []
@@ -207,15 +209,19 @@ def judge_text(question, reply, tools_called):
     JUDGE_CALLS[0] = JUDGE_CALLS[0] + 1
     prompt = (JUDGE_RUBRIC + "\n\nEmployee asked: " + question + "\nWhat the assistant did: " + did +
               "\nReply: " + reply + "\n\nGive the score and the reason.")
-    try:
-        return get_judge().invoke(prompt)
-    except Exception as error:
-        if is_daily_limit_error(error) and can_fall_back():
-            print("  [Groq daily limit reached. Switching to DeepSeek.]")
-            switch_to_deepseek()
-            _judges.clear()
-            return get_judge().invoke(prompt)
-        raise
+
+    candidates = fallback_provider_ids(provider_id)
+    for idx, pid in enumerate(candidates):
+        try:
+            return get_judge(provider_id=pid).invoke(prompt)
+        except Exception as error:
+            if pid == "groq" and is_daily_limit_error(error):
+                switch_to_deepseek()
+            if idx + 1 < len(candidates) and is_fallback_error(error):
+                next_label = PROVIDERS[candidates[idx + 1]]["label"]
+                print(f"  [{PROVIDERS[pid]['label']} failed. Falling back to {next_label}.]")
+                continue
+            raise
 
 
 def judge_reply(golden, result):

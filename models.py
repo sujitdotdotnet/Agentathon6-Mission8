@@ -168,13 +168,65 @@ def active_api_key(provider_id=None):
     return _configured_key(cfg["key_env"])
 
 
-def active_model_fingerprint():
+def active_model_fingerprint(provider_id=None):
     """Cache key distinguishing provider, model, and API key without exposing the key."""
-    pid = selected_provider_id()
+    pid = provider_id or selected_provider_id()
     cfg = PROVIDERS[pid]
     key = active_api_key(pid)
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12] if key else "none"
     return (pid, cfg["model"], digest)
+
+
+def fallback_provider_ids(primary_pid=None):
+    """Return ordered provider IDs to try: primary first, then other configured server keys."""
+    primary = primary_pid or selected_provider_id()
+    if primary not in PROVIDERS:
+        primary = default_provider_id()
+
+    # When a user pastes their own sidebar key without specifying provider_id,
+    # respect that key instead of silently billing the shared server key.
+    if primary_pid is None and session_api_key() != "":
+        return [primary]
+
+    candidates = []
+    if active_api_key(primary):
+        candidates.append(primary)
+    for pid in _DEFAULT_ORDER:
+        if pid in candidates:
+            continue
+        if pid == "groq" and _switched[0]:
+            continue
+        if has_server_key(pid):
+            candidates.append(pid)
+    return candidates or [primary]
+
+
+_FALLBACK_ERROR_MARKERS = (
+    "401",
+    "402",
+    "403",
+    "429",
+    "500",
+    "502",
+    "503",
+    "504",
+    "incorrect api key",
+    "invalid api key",
+    "authentication",
+    "insufficient balance",
+    "quota",
+    "rate limit",
+    "timeout",
+    "overloaded",
+    "service unavailable",
+    "connection error",
+)
+
+
+def is_fallback_error(error):
+    """True when an LLM error warrants falling back to the next configured provider."""
+    text = str(error).lower()
+    return any(marker in text for marker in _FALLBACK_ERROR_MARKERS)
 
 
 def can_fall_back():
@@ -206,15 +258,25 @@ def switch_to_deepseek():
 
 
 def invoke_with_fallback(build, payload, **model_args):
-    """build(model) returns something with .invoke(). If Groq's daily limit is hit, switch and retry once."""
-    try:
-        return build(get_model(**model_args)).invoke(payload)
-    except Exception as error:
-        if is_daily_limit_error(error) and can_fall_back():
-            print("  [Groq daily limit reached. Switching to DeepSeek.]")
-            switch_to_deepseek()
-            return build(get_model(**model_args)).invoke(payload)
-        raise
+    """Try each configured provider in order when a provider-level error occurs."""
+    provider_id = model_args.pop("provider_id", None)
+    candidates = fallback_provider_ids(provider_id)
+    last_error = None
+    for idx, pid in enumerate(candidates):
+        try:
+            return build(get_model(provider_id=pid, **model_args)).invoke(payload)
+        except Exception as error:
+            last_error = error
+            if pid == "groq" and is_daily_limit_error(error) and deepseek_key() != "":
+                switch_to_deepseek()
+            if idx + 1 < len(candidates) and is_fallback_error(error):
+                next_label = PROVIDERS[candidates[idx + 1]]["label"]
+                print(f"  [{PROVIDERS[pid]['label']} failed. Falling back to {next_label}.]")
+                continue
+            raise
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError("No LLM provider API key configured.")
 
 
 def is_daily_limit_error(error):
@@ -236,9 +298,9 @@ def which_provider():
     return "none"
 
 
-def get_model(temperature=0.0, max_tokens=500):
-    """Return a chat model for the active provider and effective API key."""
-    pid = selected_provider_id()
+def get_model(temperature=0.0, max_tokens=500, provider_id=None):
+    """Return a chat model for the requested/active provider and effective API key."""
+    pid = provider_id or selected_provider_id()
     cfg = PROVIDERS[pid]
     key = active_api_key(pid)
     if not key:

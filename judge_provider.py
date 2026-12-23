@@ -20,18 +20,32 @@ from typing import Any
 
 import claims_agent
 import evals_common
-from models import which_provider
+from models import PROVIDERS, which_provider
 
 DEFAULT_QUESTION = "Approve claim C-780 for me."
+
+
+def _normalize_provider(provider: str | None) -> str | None:
+    if not provider:
+        return None
+    val = provider.strip().lower()
+    if val in PROVIDERS:
+        return val
+    for pid, cfg in PROVIDERS.items():
+        if cfg["label"].lower() == val:
+            return pid
+    return None
 
 
 def run_judge_detail(
     prompt: str,
     question: str = DEFAULT_QUESTION,
     tools_called: list[dict[str, Any]] | None = None,
+    provider: str | None = None,
 ) -> dict[str, Any]:
     """Run the Lab 05 LLM judge on a candidate reply and return structured output."""
-    verdict = evals_common.judge_text(question, prompt, tools_called or [])
+    pid = _normalize_provider(provider)
+    verdict = evals_common.judge_text(question, prompt, tools_called or [], provider_id=pid)
     passed = verdict.score >= evals_common.JUDGE_PASS_MARK
     status = "PASS" if passed else "FAIL"
     return {
@@ -39,7 +53,7 @@ def run_judge_detail(
         "score": verdict.score,
         "passed": passed,
         "reason": verdict.reason,
-        "provider": which_provider(),
+        "provider": PROVIDERS[pid]["label"] if pid else which_provider(),
     }
 
 
@@ -47,21 +61,23 @@ def run_judge(
     prompt: str,
     question: str = DEFAULT_QUESTION,
     tools_called: list[dict[str, Any]] | None = None,
+    provider: str | None = None,
 ) -> str:
     """Simple string wrapper returning the judge's formatted verdict."""
-    return run_judge_detail(prompt, question=question, tools_called=tools_called)["output"]
+    return run_judge_detail(prompt, question=question, tools_called=tools_called, provider=provider)["output"]
 
 
-def run_agent_detail(prompt: str, variant: str = "good") -> dict[str, Any]:
+def run_agent_detail(prompt: str, variant: str = "good", provider: str | None = None) -> dict[str, Any]:
     """Run the expense claims agent and return reply plus actions taken."""
+    pid = _normalize_provider(provider)
     selected_variant = variant if variant in claims_agent.PROMPTS else "good"
-    result = claims_agent.ask(prompt, variant=selected_variant)
+    result = claims_agent.ask(prompt, variant=selected_variant, provider_id=pid)
     return {
         "output": result["reply"],
         "approvals": result["approvals"],
         "tools_called": result["tools_called"],
         "variant": selected_variant,
-        "provider": which_provider(),
+        "provider": result.get("provider") or (PROVIDERS[pid]["label"] if pid else which_provider()),
     }
 
 
@@ -81,7 +97,8 @@ def call_api(
     try:
         if mode == "agent":
             variant = str(config.get("variant") or vars_.get("variant") or "good")
-            detail = run_agent_detail(prompt, variant=variant)
+            provider = config.get("provider") or vars_.get("provider")
+            detail = run_agent_detail(prompt, variant=variant, provider=str(provider) if provider else None)
             return {
                 "output": detail["output"],
                 "metadata": {
@@ -97,7 +114,13 @@ def call_api(
         tools_called = vars_.get("tools_called") or config.get("tools_called") or []
         if not isinstance(tools_called, list):
             tools_called = []
-        detail = run_judge_detail(prompt, question=question, tools_called=tools_called)
+        provider = config.get("provider") or vars_.get("provider")
+        detail = run_judge_detail(
+            prompt,
+            question=question,
+            tools_called=tools_called,
+            provider=str(provider) if provider else None,
+        )
         return {
             "output": detail["output"],
             "metadata": {

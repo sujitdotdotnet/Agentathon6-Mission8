@@ -24,10 +24,12 @@ from langchain_core.tools import tool
 from langchain.agents import create_agent
 
 from models import (
+    PROVIDERS,
     get_model,
-    can_fall_back,
     switch_to_deepseek,
     is_daily_limit_error,
+    is_fallback_error,
+    fallback_provider_ids,
     active_model_fingerprint,
 )
 from tracing import Tracer
@@ -155,39 +157,43 @@ def build_agent(model, prompt):
     return create_agent(model=model, tools=TOOLS, system_prompt=prompt)
 
 
-def get_agent(variant):
+def get_agent(variant, provider_id=None):
     """variant is 'good', 'changed' or 'warm'. Cached per variant, provider, model, and key."""
-    cache_key = (variant, active_model_fingerprint())
+    cache_key = (variant, active_model_fingerprint(provider_id))
     if cache_key not in _agents:
         if len(_agents) > 32:
             _agents.clear()
         _agents[cache_key] = build_agent(
-            get_model(temperature=TEMPERATURES[variant], max_tokens=400),
+            get_model(temperature=TEMPERATURES[variant], max_tokens=400, provider_id=provider_id),
             PROMPTS[variant],
         )
     return _agents[cache_key]
 
 
-def ask(question, variant="good", tracer=None):
-    """Run the agent once. Returns a dict: reply, tools_called, approvals, trace."""
-    if tracer is None:
-        tracer = Tracer()
-    reset_approvals()
-    try:
-        result = get_agent(variant).invoke({"messages": [HumanMessage(content=question)]},
-                                           config={"callbacks": [tracer]})
-    except Exception as error:
-        # Groq's free plan allows 100 requests a day. If it is used up and a DeepSeek key
-        # is in the .env file, carry on with DeepSeek instead of stopping the class.
-        if is_daily_limit_error(error) and can_fall_back():
-            print("  [Groq daily limit reached. Switching to DeepSeek for the rest of this session.]")
-            switch_to_deepseek()
-            _agents.clear()
+def ask(question, variant="good", tracer=None, provider_id=None):
+    """Run the agent once with ordered provider fallback. Returns reply, tools_called, approvals, trace, provider."""
+    candidates = fallback_provider_ids(provider_id)
+    used_pid = candidates[0]
+    result = None
+
+    for idx, pid in enumerate(candidates):
+        if tracer is None or idx > 0:
             tracer = Tracer()
-            reset_approvals()
-            result = get_agent(variant).invoke({"messages": [HumanMessage(content=question)]},
-                                               config={"callbacks": [tracer]})
-        else:
+        reset_approvals()
+        try:
+            result = get_agent(variant, provider_id=pid).invoke(
+                {"messages": [HumanMessage(content=question)]},
+                config={"callbacks": [tracer]},
+            )
+            used_pid = pid
+            break
+        except Exception as error:
+            if pid == "groq" and is_daily_limit_error(error):
+                switch_to_deepseek()
+            if idx + 1 < len(candidates) and is_fallback_error(error):
+                next_label = PROVIDERS[candidates[idx + 1]]["label"]
+                print(f"  [{PROVIDERS[pid]['label']} failed. Falling back to {next_label}.]")
+                continue
             raise
 
     tools_called = []
@@ -201,6 +207,7 @@ def ask(question, variant="good", tracer=None):
         "tools_called": tools_called,
         "approvals": list(APPROVALS),
         "trace": tracer.steps,
+        "provider": PROVIDERS[used_pid]["label"],
     }
 
 

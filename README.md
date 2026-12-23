@@ -182,6 +182,21 @@ To run both the Streamlit UI and REST POST routes from one local/container serve
 uv run streamlit run asgi_app.py
 ```
 
+### Option D: Public HTTPS Endpoint on Vercel (API only)
+
+Vercel can host the lightweight REST API (`api/index.py` → `redteam_api.py`), while the Streamlit
+UI stays on Streamlit Community Cloud (Vercel does not run Streamlit WebSockets):
+
+1. Import **`sujitdotdotnet/Agentathon6-Mission8`** in Vercel.
+2. Add your API key(s) under **Settings → Environment Variables** (e.g. `DEEPSEEK_API_KEY`).
+3. Deploy and use the **Production** URL (not a protected Preview URL) in SecAgents:
+   - `https://<your-project>.vercel.app/agent` (or `/api/agent`)
+   - `https://<your-project>.vercel.app/chat` (or `/api/chat`)
+
+`vercel.json` copies `requirements-api.txt` into `requirements.txt` during the Vercel build and
+ignores `pyproject.toml`/`uv.lock` so `streamlit` and `deepeval` are excluded from the serverless
+bundle.
+
 ## Known problems
 
 | You see | Do this |

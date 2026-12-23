@@ -142,6 +142,10 @@ app = Starlette(
         Route("/chat", chat_endpoint, methods=["POST"]),
         Route("/judge", judge_endpoint, methods=["POST"]),
         Route("/agent", agent_endpoint, methods=["POST"]),
+        Route("/api/health", health, methods=["GET"]),
+        Route("/api/chat", chat_endpoint, methods=["POST"]),
+        Route("/api/judge", judge_endpoint, methods=["POST"]),
+        Route("/api/agent", agent_endpoint, methods=["POST"]),
     ]
 )
 

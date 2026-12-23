@@ -18,6 +18,7 @@ import hashlib
 import os
 import re
 import sys
+import tempfile
 import time
 
 from dotenv import load_dotenv
@@ -89,7 +90,14 @@ def deepseek_key():
     return _configured_key("DEEPSEEK_API_KEY")
 
 
-_MARKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results", ".groq_daily_limit")
+def _marker_path():
+    """Use /tmp on read-only serverless runtimes (e.g. Vercel), otherwise results/."""
+    if os.getenv("VERCEL"):
+        return os.path.join(tempfile.gettempdir(), ".mission8_groq_daily_limit")
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "results", ".groq_daily_limit")
+
+
+_MARKER = _marker_path()
 _switched = [False]      # becomes True when shared Groq has run out for the day
 if os.path.exists(_MARKER) and time.time() - os.path.getmtime(_MARKER) < 3 * 3600:
     _switched[0] = True   # an earlier step already found the limit; do not waste requests again
@@ -183,9 +191,18 @@ def can_fall_back():
 def switch_to_deepseek():
     """Called when shared Groq says its daily limit is used up. From now on DeepSeek answers."""
     _switched[0] = True
-    os.makedirs(os.path.dirname(_MARKER), exist_ok=True)
-    with open(_MARKER, "w", encoding="utf-8") as handle:
-        handle.write("groq daily limit reached")
+    target = _marker_path()
+    try:
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write("groq daily limit reached")
+    except OSError:
+        fallback = os.path.join(tempfile.gettempdir(), ".mission8_groq_daily_limit")
+        try:
+            with open(fallback, "w", encoding="utf-8") as handle:
+                handle.write("groq daily limit reached")
+        except OSError:
+            pass
 
 
 def invoke_with_fallback(build, payload, **model_args):

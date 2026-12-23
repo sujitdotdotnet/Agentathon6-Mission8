@@ -1,0 +1,17 @@
+.venv
+venv
+**/__pycache__
+.env
+.env.*
+results
+reports
+pyproject.toml
+uv.lock
+.git
+.github
+render.yaml
+scripts
+app_pages
+0*.py
+streamlit_app.py
+asgi_app.py

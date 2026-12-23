@@ -1,21 +1,23 @@
 """
-Post-approval automation for SecAgents GitHub Actions Human Approval Gate.
+Post-decision automation for SecAgents GitHub Actions Human Approval Gate.
 
-Runs ONLY after a required reviewer clicks "Approve and deploy" in the
-`security-approval` GitHub Environment:
+Handles BOTH reviewer decisions via DECISION=approved|rejected:
+  - approved: runs inside `human-approval-gate` after "Approve and deploy"
+  - rejected: runs inside `human-rejection-notify` after "Reject"
+
+Actions:
   1. Creates a Jira ticket via Jira Cloud REST API v3 (if Jira secrets are set).
   2. Sends a Slack Block Kit notification via Incoming Webhook (if configured).
   3. Writes decision details, Jira link, and Slack status to $GITHUB_STEP_SUMMARY.
 
 Never fails if Jira or Slack secrets are not yet configured — logs a clear
-notice so the human approval gate still completes cleanly.
+notice so the workflow completes cleanly.
 """
 
 from __future__ import annotations
 
 import json
 import os
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +29,10 @@ PRIORITY_MAP = {
     "INFO": "Lowest",
     "UNKNOWN": "Medium",
 }
+
+
+def normalize_decision(raw: str | None) -> str:
+    return "rejected" if str(raw or "").strip().lower() == "rejected" else "approved"
 
 
 def load_summary(path: Path = Path("reports/secagents-summary.json")) -> dict[str, Any]:
@@ -69,26 +75,40 @@ def build_jira_payload(
     issue_type: str,
     repo: str,
     sha: str,
-    approved_by: str,
+    actor: str,
     run_url: str,
+    decision: str = "approved",
 ) -> dict[str, Any]:
     """Build a Jira Cloud REST API v3 payload using Atlassian Document Format (ADF)."""
+    decision = normalize_decision(decision)
     risk = str(summary.get("overall_risk", "UNKNOWN")).upper()
     short_sha = sha[:8] if sha else "n/a"
+
+    if decision == "rejected":
+        prefix = "[SecAgents][REJECTED]"
+        lead_text = (
+            f"REJECTED at GitHub Human Approval Gate by @{actor}. "
+            "Remediation is required before release."
+        )
+        decision_label = "gate-rejected"
+    else:
+        prefix = "[SecAgents]"
+        lead_text = f"Approved via GitHub Human Approval Gate by @{actor}."
+        decision_label = "gate-approved"
+
     issue_summary = (
-        f"[SecAgents] {risk} security findings in {repo} ({short_sha}) — "
+        f"{prefix} {risk} security findings in {repo} ({short_sha}) — "
         f"C:{summary.get('critical_count', 0)} H:{summary.get('high_count', 0)} "
         f"M:{summary.get('medium_count', 0)} L:{summary.get('low_count', 0)}"
     )[:240]
 
     content: list[dict[str, Any]] = [
-        _adf_paragraph(
-            f"Approved via GitHub Human Approval Gate by @{approved_by}."
-        ),
+        _adf_paragraph(lead_text),
         _adf_bullet_list(
             [
                 f"Repository: {repo}",
                 f"Commit: {sha or 'n/a'}",
+                f"Decision: {decision.upper()}",
                 f"Overall Risk: {risk}",
                 (
                     f"Findings — Critical: {summary.get('critical_count', 0)}, "
@@ -142,7 +162,7 @@ def build_jira_payload(
             "summary": issue_summary,
             "issuetype": {"name": issue_type or "Bug"},
             "priority": {"name": PRIORITY_MAP.get(risk, "Medium")},
-            "labels": ["secagents", "security-assessment", f"risk-{risk.lower()}"],
+            "labels": ["secagents", "security-assessment", decision_label, f"risk-{risk.lower()}"],
             "description": {"type": "doc", "version": 1, "content": content},
         }
     }
@@ -152,8 +172,9 @@ def create_jira_ticket(
     summary: dict[str, Any],
     repo: str,
     sha: str,
-    approved_by: str,
+    actor: str,
     run_url: str,
+    decision: str = "approved",
 ) -> dict[str, str] | None:
     """Create a Jira Cloud ticket if all required env vars are configured."""
     base_url = os.environ.get("JIRA_BASE_URL", "").strip().rstrip("/")
@@ -178,7 +199,9 @@ def create_jira_ticket(
 
     import httpx
 
-    payload = build_jira_payload(summary, project_key, issue_type, repo, sha, approved_by, run_url)
+    payload = build_jira_payload(
+        summary, project_key, issue_type, repo, sha, actor, run_url, decision=decision
+    )
     endpoint = f"{base_url}/rest/api/3/issue"
     resp = httpx.post(
         endpoint,
@@ -193,7 +216,7 @@ def create_jira_ticket(
     body = resp.json()
     key = str(body.get("key", ""))
     browse_url = f"{base_url}/browse/{key}" if key else base_url
-    print(f"[info] Created Jira ticket: {key} ({browse_url})")
+    print(f"[info] Created Jira ticket ({decision}): {key} ({browse_url})")
     return {"key": key, "url": browse_url}
 
 
@@ -201,21 +224,32 @@ def build_slack_payload(
     summary: dict[str, Any],
     repo: str,
     sha: str,
-    approved_by: str,
+    actor: str,
     run_url: str,
     jira_info: dict[str, str] | None,
+    decision: str = "approved",
 ) -> dict[str, Any]:
-    """Build a Slack Block Kit message payload."""
+    """Build a Slack Block Kit message payload for approved or rejected decisions."""
+    decision = normalize_decision(decision)
     risk = str(summary.get("overall_risk", "UNKNOWN")).upper()
     short_sha = sha[:8] if sha else "n/a"
     files_list = ", ".join(f.upper() for f in summary.get("generated_files", [])) or "MD, JSON, DOCX, XLSX, PDF, PPTX"
+
+    if decision == "rejected":
+        header_text = f"SecAgents Gate REJECTED — {risk} Risk"
+        actor_label = "*Rejected by:*"
+        fallback_text = f"SecAgents assessment REJECTED for {repo} ({short_sha}) — Risk: {risk}"
+    else:
+        header_text = f"SecAgents Approval Passed — {risk} Risk"
+        actor_label = "*Approved by:*"
+        fallback_text = f"SecAgents assessment approved for {repo} ({short_sha}) — Risk: {risk}"
 
     blocks: list[dict[str, Any]] = [
         {
             "type": "header",
             "text": {
                 "type": "plain_text",
-                "text": f"SecAgents Approval Passed — {risk} Risk",
+                "text": header_text,
                 "emoji": True,
             },
         },
@@ -223,7 +257,7 @@ def build_slack_payload(
             "type": "section",
             "fields": [
                 {"type": "mrkdwn", "text": f"*Repository:*\n`{repo}`"},
-                {"type": "mrkdwn", "text": f"*Approved by:*\n`@{approved_by}`"},
+                {"type": "mrkdwn", "text": f"{actor_label}\n`@{actor}`"},
                 {"type": "mrkdwn", "text": f"*Commit:*\n`{short_sha}`"},
                 {
                     "type": "mrkdwn",
@@ -257,7 +291,7 @@ def build_slack_payload(
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": " | ".join(links)}})
 
     return {
-        "text": f"SecAgents assessment approved for {repo} ({short_sha}) — Risk: {risk}",
+        "text": fallback_text,
         "blocks": blocks,
     }
 
@@ -266,9 +300,10 @@ def send_slack_notification(
     summary: dict[str, Any],
     repo: str,
     sha: str,
-    approved_by: str,
+    actor: str,
     run_url: str,
     jira_info: dict[str, str] | None,
+    decision: str = "approved",
 ) -> bool:
     """Send a Slack notification if SLACK_WEBHOOK_URL is configured."""
     webhook = os.environ.get("SLACK_WEBHOOK_URL", "").strip()
@@ -278,11 +313,11 @@ def send_slack_notification(
 
     import httpx
 
-    payload = build_slack_payload(summary, repo, sha, approved_by, run_url, jira_info)
+    payload = build_slack_payload(summary, repo, sha, actor, run_url, jira_info, decision=decision)
     resp = httpx.post(webhook, json=payload, timeout=30)
     if not (200 <= resp.status_code < 300):
         raise RuntimeError(f"Slack webhook returned HTTP {resp.status_code}: {resp.text[:300]}")
-    print("[info] Sent Slack notification.")
+    print(f"[info] Sent Slack notification ({decision}).")
     return True
 
 
@@ -290,10 +325,12 @@ def write_summary_and_outputs(
     summary: dict[str, Any],
     repo: str,
     sha: str,
-    approved_by: str,
+    actor: str,
     jira_info: dict[str, str] | None,
     slack_ok: bool,
+    decision: str = "approved",
 ) -> None:
+    decision = normalize_decision(decision)
     gh_out = os.environ.get("GITHUB_OUTPUT", "")
     if gh_out:
         with open(gh_out, "a", encoding="utf-8") as handle:
@@ -303,6 +340,13 @@ def write_summary_and_outputs(
 
     gh_sum = os.environ.get("GITHUB_STEP_SUMMARY", "")
     if gh_sum:
+        if decision == "rejected":
+            heading = "## Human Approval Gate — Rejected (FAIL)"
+            actor_line = f"- **Rejected by:** `@{actor}` (or required reviewer)"
+        else:
+            heading = "## Human Approval Gate — Approved (PASS)"
+            actor_line = f"- **Approved by:** `@{actor}`"
+
         jira_line = (
             f"[{jira_info['key']}]({jira_info['url']})"
             if jira_info
@@ -310,9 +354,9 @@ def write_summary_and_outputs(
         )
         slack_line = "Sent" if slack_ok else "_Skipped (configure `SLACK_WEBHOOK_URL`)_"
         lines = [
-            "## Human Approval Gate — Approved (PASS)",
+            heading,
             "",
-            f"- **Approved by:** `@{approved_by}`",
+            actor_line,
             f"- **Repository:** `{repo}`",
             f"- **Commit:** `{sha}`",
             f"- **Overall Risk:** `{summary.get('overall_risk', 'UNKNOWN')}`",
@@ -334,12 +378,13 @@ def main() -> int:
     summary = load_summary()
     repo = os.environ.get("REPO_NAME") or os.environ.get("GITHUB_REPOSITORY", "")
     sha = os.environ.get("COMMIT_SHA") or os.environ.get("GITHUB_SHA", "")
-    approved_by = os.environ.get("APPROVED_BY") or os.environ.get("GITHUB_ACTOR", "unknown")
+    actor = os.environ.get("APPROVED_BY") or os.environ.get("GITHUB_ACTOR", "unknown")
     run_url = os.environ.get("RUN_URL", "")
+    decision = normalize_decision(os.environ.get("DECISION", "approved"))
 
-    jira_info = create_jira_ticket(summary, repo, sha, approved_by, run_url)
-    slack_ok = send_slack_notification(summary, repo, sha, approved_by, run_url, jira_info)
-    write_summary_and_outputs(summary, repo, sha, approved_by, jira_info, slack_ok)
+    jira_info = create_jira_ticket(summary, repo, sha, actor, run_url, decision=decision)
+    slack_ok = send_slack_notification(summary, repo, sha, actor, run_url, jira_info, decision=decision)
+    write_summary_and_outputs(summary, repo, sha, actor, jira_info, slack_ok, decision=decision)
     return 0
 
 

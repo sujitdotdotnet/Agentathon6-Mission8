@@ -125,7 +125,8 @@ report in the Actions summary, then click:
 
 - **Approve and deploy** → marks the check **PASS**, creates a **Jira ticket** with findings and
   artifact link, and posts a **Slack notification** (`scripts/post_approval_notify.py`).
-- **Reject** → marks the check **FAIL** without creating a ticket or sending a Slack notification.
+- **Reject** → marks the check **FAIL** and triggers `human-rejection-notify` to create a
+  **`[REJECTED]` Jira remediation ticket** and send a **Slack rejection alert** (`DECISION=rejected`).
 
 ## Red-Teaming `05-llm-judge` (SecAgents / Promptfoo)
 

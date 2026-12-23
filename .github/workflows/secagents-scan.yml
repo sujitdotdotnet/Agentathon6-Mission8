@@ -169,9 +169,66 @@ jobs:
     runs-on: ubuntu-latest
     environment: security-approval
     outputs:
+      was_approved: ${{ steps.approved_flag.outputs.approved }}
       jira_issue_key: ${{ steps.notify.outputs.jira_issue_key }}
       jira_issue_url: ${{ steps.notify.outputs.jira_issue_url }}
       slack_notified: ${{ steps.notify.outputs.slack_notified }}
+    steps:
+      - name: Mark gate as approved
+        id: approved_flag
+        run: echo "approved=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download assessment reports artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: secagents-reports-${{ github.sha }}
+          path: reports
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install notification dependencies
+        run: pip install httpx
+
+      - name: Create Jira ticket & send Slack notification (Approved)
+        id: notify
+        env:
+          DECISION: approved
+          JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL || vars.JIRA_BASE_URL }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          JIRA_PROJECT_KEY: ${{ secrets.JIRA_PROJECT_KEY || vars.JIRA_PROJECT_KEY }}
+          JIRA_ISSUE_TYPE: ${{ vars.JIRA_ISSUE_TYPE || 'Bug' }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          APPROVED_BY: ${{ github.actor }}
+          REPO_NAME: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          FALLBACK_RISK: ${{ needs.security-assessment.outputs.overall_risk }}
+          FALLBACK_CRITICAL: ${{ needs.security-assessment.outputs.critical_count }}
+          FALLBACK_HIGH: ${{ needs.security-assessment.outputs.high_count }}
+          FALLBACK_MEDIUM: ${{ needs.security-assessment.outputs.medium_count }}
+          FALLBACK_LOW: ${{ needs.security-assessment.outputs.low_count }}
+        run: python scripts/post_approval_notify.py
+
+  human-rejection-notify:
+    name: Human Rejection Handler → Jira Ticket & Slack Notify
+    needs: [security-assessment, human-approval-gate]
+    if: >-
+      always() &&
+      needs.security-assessment.result == 'success' &&
+      needs.human-approval-gate.result == 'failure' &&
+      needs.human-approval-gate.outputs.was_approved != 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      jira_issue_key: ${{ steps.notify_reject.outputs.jira_issue_key }}
+      jira_issue_url: ${{ steps.notify_reject.outputs.jira_issue_url }}
+      slack_notified: ${{ steps.notify_reject.outputs.slack_notified }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -190,9 +247,10 @@ jobs:
       - name: Install notification dependencies
         run: pip install httpx
 
-      - name: Create Jira ticket & send Slack notification
-        id: notify
+      - name: Create Jira remediation ticket & send Slack rejection alert
+        id: notify_reject
         env:
+          DECISION: rejected
           JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL || vars.JIRA_BASE_URL }}
           JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
           JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}

@@ -193,9 +193,9 @@ UI stays on Streamlit Community Cloud (Vercel does not run Streamlit WebSockets)
    - `https://<your-project>.vercel.app/agent` (or `/api/agent`)
    - `https://<your-project>.vercel.app/chat` (or `/api/chat`)
 
-`vercel.json` copies `requirements-api.txt` into `requirements.txt` during the Vercel build and
-ignores `pyproject.toml`/`uv.lock` so `streamlit` and `deepeval` are excluded from the serverless
-bundle.
+`.vercelignore` excludes `pyproject.toml`/`uv.lock` (keeping `streamlit` and `deepeval` out of the
+serverless bundle), and `vercel.json` installs only `requirements-api.txt` into Vercel's Python
+virtual environment via `uv pip install`.
 
 ## Known problems
 

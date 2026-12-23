@@ -1,13 +1,10 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "installCommand": "cp requirements-api.txt requirements.txt && rm -f pyproject.toml uv.lock",
+  "installCommand": "uv pip install --python \"${VIRTUAL_ENV:-/vercel/build/.vercel/python/.venv}/bin/python\" -r requirements-api.txt",
   "functions": {
     "api/index.py": {
       "maxDuration": 60,
       "excludeFiles": "{.venv/**,results/**,reports/**,app_pages/**,scripts/**,.github/**,0*.py,streamlit_app.py,asgi_app.py,**/__pycache__/**}"
     }
-  },
-  "rewrites": [
-    { "source": "/(.*)", "destination": "/api/index" }
-  ]
+  }
 }

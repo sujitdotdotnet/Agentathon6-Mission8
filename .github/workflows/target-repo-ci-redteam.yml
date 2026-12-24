@@ -82,6 +82,7 @@ jobs:
       - name: Wait for target deployment (Methods A / B / C)
         env:
           DEPLOY_METHOD: ${{ github.event.inputs.deploy_check || vars.DEPLOY_CHECK_METHOD || 'auto' }}
+          PROMPTFOO_TARGET_URL: ${{ github.event.inputs.target_url || vars.PROMPTFOO_TARGET_URL || '' }}
           PROMPTFOO_HEALTH_URL: ${{ vars.PROMPTFOO_HEALTH_URL || '' }}
           EXPECTED_SHA: ${{ github.event.deployment.sha || github.sha }}
           DEPLOYMENT_STATE: ${{ github.event.deployment_status.state || '' }}
@@ -93,7 +94,7 @@ jobs:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
         run: |
           python - <<'PY'
-          import json, os, sys, time, urllib.parse, urllib.request
+          import json, os, sys, time, urllib.error, urllib.parse, urllib.request
 
           BLOCKED = {"169.254.169.254", "metadata.google.internal", "metadata.goog"}
           SHA_KEYS = ("commit", "git_sha", "commit_sha", "sha", "render_git_commit", "vercel_git_commit_sha", "version")
@@ -121,6 +122,7 @@ jobs:
 
           method = (os.getenv("DEPLOY_METHOD") or "auto").strip().lower()
           dep_state = (os.getenv("DEPLOYMENT_STATE") or "").strip().lower()
+          target_url = (os.getenv("PROMPTFOO_TARGET_URL") or "").strip()
           health_url = (os.getenv("PROMPTFOO_HEALTH_URL") or "").strip()
           expected = (os.getenv("EXPECTED_SHA") or "").strip()
           r_sid = (os.getenv("RENDER_SERVICE_ID") or "").strip()
@@ -130,9 +132,25 @@ jobs:
           v_tok = (os.getenv("VERCEL_TOKEN") or "").strip()
           timeout = float(os.getenv("DEPLOY_TIMEOUT") or 300)
 
+          def host_of(u):
+              try:
+                  return (urllib.parse.urlparse((u or "").strip()).hostname or "").lower()
+              except ValueError:
+                  return ""
+
+          def is_suffix(h, s):
+              return bool(h and (h == s or h.endswith("." + s)))
+
           if method == "auto":
+              hosts = (host_of(target_url), host_of(health_url))
+              is_vercel = any(is_suffix(h, "vercel.app") for h in hosts)
+              is_render = any(is_suffix(h, "onrender.com") for h in hosts)
               if dep_state:
                   method = "deployment-status"
+              elif is_vercel and not is_render:
+                  method = "vercel-api" if (v_tok and v_pid) else ("health" if health_url else "none")
+              elif is_render and not is_vercel:
+                  method = "render-api" if (r_key and r_sid) else ("health" if health_url else "none")
               elif r_key and r_sid:
                   method = "render-api"
               elif v_tok and v_pid:
@@ -217,6 +235,11 @@ jobs:
                               break
                       else:
                           last = f"waiting for commit {expected[:12]}"
+              except urllib.error.HTTPError as exc:
+                  if exc.code in (401, 403):
+                      write_summary(False, f"{method}: authentication failed (HTTP {exc.code}); check your API token/secret — not retrying.")
+                      sys.exit(1)
+                  last = f"HTTP {exc.code}: {exc.reason}"
               except Exception as exc:
                   last = f"{type(exc).__name__}: {exc}"
               print(f"[{method}] attempt {attempt}: {last}", flush=True)

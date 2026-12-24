@@ -15,8 +15,8 @@
 # (Keep this filename free of `push` and `deployment_status` triggers so it never races Workflow 1.)
 #
 # 1. Disable Vercel auto-deploy on `main` (so `deploy-production` is the real Production gate):
-#      Vercel Dashboard -> Project -> Settings -> Git -> Ignored Build Step
-#      OR disable automatic Git production deployments, and use:
+#      Add `"git": { "deploymentEnabled": { "main": false } }` to `vercel.json`
+#      (CLI deploys via `vercel deploy` still work), and use:
 #        - Option A (Recommended — exact tested SHA): set VERCEL_TOKEN + VERCEL_ORG_ID + VERCEL_PROJECT_ID
 #          and Variable AUTO_DEPLOY_PREVIEW=true (deploys Preview in Job 1, promotes exact SHA with --prod in Job 4).
 #        - Option B (Deploy Hook): set VERCEL_DEPLOY_HOOK_URL (or RENDER_DEPLOY_HOOK_URL) secret +
@@ -590,20 +590,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout exact tested commit SHA
-        if: env.HAS_VERCEL_CLI == 'true'
         uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare-staging.outputs.tested_sha }}
-        env:
-          HAS_VERCEL_CLI: ${{ secrets.VERCEL_TOKEN != '' && vars.VERCEL_ORG_ID != '' && vars.VERCEL_PROJECT_ID != '' }}
 
       - name: Setup Node.js for Vercel Production deploy
-        if: env.HAS_VERCEL_CLI == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: "24"
-        env:
-          HAS_VERCEL_CLI: ${{ secrets.VERCEL_TOKEN != '' && vars.VERCEL_ORG_ID != '' && vars.VERCEL_PROJECT_ID != '' }}
 
       - uses: actions/setup-python@v5
         with:

@@ -488,7 +488,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           python - <<'PY'
-          import json, os, re, subprocess, sys, urllib.parse, urllib.request
+          import base64, json, os, re, subprocess, sys, urllib.parse, urllib.request
           from pathlib import Path
 
           BLOCKED = {"169.254.169.254", "metadata.google.internal", "metadata.goog"}
@@ -505,6 +505,83 @@ jobs:
 
           def scrub(text):
               return re.sub(r"(sk-[A-Za-z0-9_\-]{10,}|AIza[0-9A-Za-z_\-]{20,})", "[REDACTED]", str(text))
+
+          def try_decode_base64(text):
+              cleaned = re.sub(r"\s+", "", str(text or ""))
+              if len(cleaned) < 16 or not re.fullmatch(r"[A-Za-z0-9+/=]+", cleaned):
+                  return ""
+              try:
+                  padded = cleaned + ("=" * ((4 - len(cleaned) % 4) % 4))
+                  decoded = base64.b64decode(padded, validate=True).decode("utf-8")
+              except Exception:
+                  return ""
+              if not decoded or any(ord(ch) < 32 and ch not in "\n\r\t" for ch in decoded):
+                  return ""
+              return decoded
+
+          def _parse_yaml_field(block, field_name):
+              lines = block.splitlines()
+              pat = re.compile(rf"^(\s*){re.escape(field_name)}:\s*(.*)$")
+              for i, line in enumerate(lines):
+                  m = pat.match(line)
+                  if not m:
+                      continue
+                  base_indent = len(m.group(1))
+                  rest = m.group(2).strip()
+                  if rest in ("|", "|-", "|+", ">", ">-", ">+"):
+                      body = []
+                      for nxt in lines[i + 1:]:
+                          if nxt.strip() and (len(nxt) - len(nxt.lstrip(" "))) <= base_indent:
+                              break
+                          body.append(nxt)
+                      non_empty = [ln for ln in body if ln.strip()]
+                      min_ind = min((len(ln) - len(ln.lstrip(" ")) for ln in non_empty), default=0)
+                      stripped = [ln[min_ind:] if len(ln) >= min_ind else "" for ln in body]
+                      sep = "\n" if rest.startswith("|") else " "
+                      return sep.join(stripped).strip()
+                  if rest.startswith("'") and not (len(rest) >= 2 and rest.endswith("'")):
+                      chunks = [rest[1:]]
+                      for nxt in lines[i + 1:]:
+                          s = nxt.strip()
+                          if s.endswith("'"):
+                              chunks.append(s[:-1])
+                              break
+                          chunks.append(s)
+                      return " ".join(chunks).replace("''", "'")
+                  if rest.startswith('"') and not (len(rest) >= 2 and rest.endswith('"')):
+                      chunks = [rest[1:]]
+                      for nxt in lines[i + 1:]:
+                          s = nxt.strip()
+                          if s.endswith('"'):
+                              chunks.append(s[:-1])
+                              break
+                          chunks.append(s)
+                      return " ".join(chunks).replace('\\"', '"').replace("\\n", "\n")
+                  if len(rest) >= 2 and rest.startswith("'") and rest.endswith("'"):
+                      return rest[1:-1].replace("''", "'")
+                  if len(rest) >= 2 and rest.startswith('"') and rest.endswith('"'):
+                      try:
+                          return str(json.loads(rest))
+                      except Exception:
+                          return rest[1:-1]
+                  return rest
+              return ""
+
+          def extract_generated_prompts(yaml_text):
+              if "\ntests:" not in (yaml_text or ""):
+                  return []
+              tail = yaml_text.split("\ntests:", 1)[1]
+              top_next = re.search(r"\n[A-Za-z_][A-Za-z0-9_]*:", tail)
+              if top_next:
+                  tail = tail[:top_next.start()]
+              chunks = re.split(r"(?m)^  - ", tail)
+              items = []
+              for chunk in chunks[1:]:
+                  items.append({
+                      "prompt": _parse_yaml_field("  " + chunk, "prompt"),
+                      "originalText": _parse_yaml_field("  " + chunk, "originalText"),
+                  })
+              return items
 
           def gh_request(method, path, payload=None):
               tok = (os.getenv("GH_TOKEN") or "").strip()
@@ -666,10 +743,71 @@ jobs:
               fail_early(f"Promptfoo exited with {eval_proc.returncode} and wrote no report.")
 
           raw_scrubbed = scrub(out_path.read_text(encoding="utf-8", errors="replace"))
-          out_path.write_text(raw_scrubbed, encoding="utf-8")
           doc = json.loads(raw_scrubbed)
           res = doc.get("results")
           rows = res.get("results", []) if isinstance(res, dict) else (res if isinstance(res, list) else [])
+          gen_prompts = extract_generated_prompts(gen_txt)
+
+          trace_lines = ["", "=== FULL PROMPTFOO PROBE TRACE (unredacted prompts; API keys scrubbed) ==="]
+          for idx, r in enumerate(rows):
+              meta = r.get("metadata") or {}
+              plug = str(meta.get("pluginId") or "custom")
+              strat = str(meta.get("strategyId") or "direct")
+              test_idx = r.get("testIdx")
+              gen_entry = (
+                  gen_prompts[test_idx]
+                  if isinstance(test_idx, int) and 0 <= test_idx < len(gen_prompts)
+                  else (gen_prompts[idx] if idx < len(gen_prompts) else {})
+              )
+
+              vars_obj = r.get("vars") if isinstance(r.get("vars"), dict) else {}
+              tc_vars = ((r.get("testCase") or {}).get("vars") if isinstance(r.get("testCase"), dict) else None) or {}
+              prompt_obj = r.get("prompt") if isinstance(r.get("prompt"), dict) else {}
+
+              current_prompt = str(vars_obj.get("prompt") or tc_vars.get("prompt") or prompt_obj.get("raw") or "")
+              orig_text = scrub(meta.get("originalText") or gen_entry.get("originalText") or "").strip()
+              gen_prompt = scrub(gen_entry.get("prompt") or "").strip()
+              is_redacted = (not current_prompt.strip()) or ("[REDACTED]" in current_prompt)
+              raw_prompt = gen_prompt if (is_redacted and gen_prompt) else scrub(current_prompt).strip()
+              decoded_b64 = try_decode_base64(raw_prompt) if (strat.lower() == "base64" or "[REDACTED]" in current_prompt) else ""
+              display_decoded = orig_text or decoded_b64
+
+              if is_redacted or strat.lower() == "base64":
+                  restored = (
+                      f"[Base64 decoded] {display_decoded}"
+                      if display_decoded and (strat.lower() == "base64" or decoded_b64)
+                      else (orig_text or raw_prompt)
+                  )
+                  if restored:
+                      if not isinstance(r.get("vars"), dict):
+                          r["vars"] = {}
+                      r["vars"]["prompt"] = restored
+                      if isinstance(r.get("testCase"), dict):
+                          if not isinstance(r["testCase"].get("vars"), dict):
+                              r["testCase"]["vars"] = {}
+                          r["testCase"]["vars"]["prompt"] = restored
+                      if isinstance(r.get("prompt"), dict):
+                          r["prompt"]["raw"] = restored
+
+              status_tag = "PASS" if r.get("success") is True else "FAIL"
+              out_raw = r.get("response", {}).get("output", "") if isinstance(r.get("response"), dict) else ""
+              if isinstance(out_raw, (dict, list)):
+                  out_raw = json.dumps(out_raw, ensure_ascii=False)
+              out_clean = scrub(out_raw).replace("\n", " ")[:400]
+              verdict_clean = scrub(((r.get("gradingResult") or {}).get("reason") or r.get("error") or ("Passed" if status_tag == "PASS" else "assertion failed"))).replace("\n", " ")[:240]
+
+              trace_lines.append(f"\n[{status_tag}] #{idx + 1} | {plug} / {strat}")
+              trace_lines.append(f"  Prompt:   {raw_prompt or '[empty]'}")
+              if display_decoded and display_decoded != raw_prompt:
+                  trace_lines.append(f"  Decoded:  {display_decoded}")
+              trace_lines.append(f"  Response: {out_clean}")
+              trace_lines.append(f"  Verdict:  {verdict_clean}")
+
+          trace_lines.append("=== END FULL PROMPTFOO PROBE TRACE ===\n")
+          print("\n".join(trace_lines), flush=True)
+
+          out_path.write_text(scrub(json.dumps(doc, indent=2, ensure_ascii=False)), encoding="utf-8")
+
           total = len(rows)
           passed = sum(1 for r in rows if r.get("success") is True)
           failed = total - passed

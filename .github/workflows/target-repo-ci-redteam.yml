@@ -16,6 +16,7 @@
 #
 # 3. GitHub Environment (Settings -> Environments -> New environment):
 #      Name: redteam-approval   -> Check "Required reviewers" -> add your GitHub username -> Save
+#      (Runs ONLY when Promptfoo fails below threshold — passing runs auto-complete green.)
 
 name: Post-Deploy Promptfoo Red-Team & Human Gate
 
@@ -460,8 +461,9 @@ jobs:
 
   human-approval-gate:
     needs: [wait-for-deploy, promptfoo]
-    # Runs ALWAYS (even if Promptfoo failed) so a human reviewer can Accept risk or Reject
-    if: always() && (github.event_name != 'deployment_status' || github.event.deployment_status.state == 'success') && (needs.wait-for-deploy.result == 'success' || needs.wait-for-deploy.result == 'skipped')
+    # Runs ONLY when Promptfoo fails below threshold (passing runs auto-complete green).
+    # `always()` is required in GitHub Actions so the job is not skipped when `promptfoo` fails.
+    if: always() && needs.promptfoo.result == 'failure' && (github.event_name != 'deployment_status' || github.event.deployment_status.state == 'success') && (needs.wait-for-deploy.result == 'success' || needs.wait-for-deploy.result == 'skipped')
     runs-on: ubuntu-latest
     environment: redteam-approval
     steps:
@@ -472,10 +474,10 @@ jobs:
           GATE_ACTOR: ${{ github.actor }}
           GATE_SHA: ${{ github.event.deployment.sha || github.sha }}
         run: |
-          echo "### Human Approval Gate — APPROVED" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Human Approval Gate — APPROVED (Risk Accepted)" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Environment:** \`redteam-approval\`" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Promptfoo Job Result:** \`$PF_RESULT\` (step outcome: \`$PF_OUTCOME\`)" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Triggered by:** \`$GATE_ACTOR\`" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Commit SHA:** \`$GATE_SHA\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "Human approval granted for commit $GATE_SHA (Promptfoo result: $PF_RESULT)."
+          echo "Human risk-acceptance approval granted for commit $GATE_SHA after Promptfoo failure ($PF_RESULT)."

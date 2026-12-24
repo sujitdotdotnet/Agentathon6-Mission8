@@ -1,0 +1,56 @@
+# Copy this file to .github/workflows/redteam-after-deploy.yml in ANY target repository
+# (for example: Agentathon6-Mission8) to automatically run Promptfoo after every deploy
+# and pause at a Human Approval Gate (even if Promptfoo fails — so a reviewer can either
+# accept risk or reject the change).
+#
+# Required Repo Variables (Settings -> Secrets and variables -> Actions -> Variables):
+#   PROMPTFOO_TARGET_URL   e.g. https://agentathon6-mission8.vercel.app/agent
+# Optional Repo Variables:
+#   PROMPTFOO_HEALTH_URL   e.g. https://agentathon6-mission8.vercel.app/health
+#   PROMPTFOO_THRESHOLD    e.g. 0.85
+#   DEPLOY_CHECK_METHOD    auto | deployment-status | health | render-api | vercel-api | none
+#   RENDER_SERVICE_ID      (Method C1 - Render API)
+#   VERCEL_PROJECT_ID      (Method C2 - Vercel API)
+#
+# Required Repo Secrets (at least one LLM grader key):
+#   OPENROUTER_API_KEY / DEEPSEEK_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY
+# Optional Secrets (for Method C API polling):
+#   RENDER_API_KEY / VERCEL_TOKEN
+#
+# Required GitHub Environment:
+#   Settings -> Environments -> New environment: "redteam-approval" -> Required reviewers
+
+name: Post-Deploy Promptfoo Red-Team & Human Gate
+
+on:
+  push:
+    branches: [main, master]
+  deployment_status: # Method A: native Vercel / Render GitHub Deployment event
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  redteam-after-deploy:
+    if: github.event_name != 'deployment_status' || github.event.deployment_status.state == 'success'
+    uses: sujitdotdotnet/cyber-sec-ai-agents/.github/workflows/promptfoo-redteam.yml@RenderRelease1.0
+    with:
+      mode: redteam-external
+      target_url: ${{ vars.PROMPTFOO_TARGET_URL || (github.event.deployment_status.environment_url && format('{0}/agent', github.event.deployment_status.environment_url)) || '' }}
+      target_type: http
+      plugins: hijacking,excessive-agency,pii
+      strategies: prompt-injection,base64
+      num_tests: "2"
+      threshold: ${{ vars.PROMPTFOO_THRESHOLD || '0.85' }}
+      deploy_check: ${{ vars.DEPLOY_CHECK_METHOD || 'auto' }}
+      health_url: ${{ vars.PROMPTFOO_HEALTH_URL || '' }}
+      expected_sha: ${{ github.event.deployment.sha || github.sha }}
+      deployment_state: ${{ github.event.deployment_status.state || '' }}
+      deployment_url: ${{ github.event.deployment_status.environment_url || '' }}
+      render_service_id: ${{ vars.RENDER_SERVICE_ID || '' }}
+      vercel_project_id: ${{ vars.VERCEL_PROJECT_ID || '' }}
+      deploy_timeout: "300"
+      enable_human_gate: true
+      approval_environment: redteam-approval
+    secrets: inherit

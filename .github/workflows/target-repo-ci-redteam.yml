@@ -1,50 +1,53 @@
-# Chained Security -> Promptfoo Red-Team -> Gated Production Deploy Workflow
+# Chained dev -> Preview -> SecAgents -> Promptfoo -> main (Production) Workflow
 #
-# Strict sequential order:
-#   1. Workflow 1: "SecAgents Security Assessment" (secagents-scan.yml) runs on push
-#      and pauses at `security-approval` if flagged.
-#   2. THIS Workflow (target-repo-ci-redteam.yml) runs ONLY via `workflow_run`
+# Clean two-branch GitOps flow (zero Vercel deadlock, zero contradictory triggers):
+#   1. Commit & push to `dev` (never directly to `main`):
+#        - Vercel automatically deploys `dev` -> Preview URL (Production on `main` is untouched)
+#        - Workflow 1: "SecAgents Security Assessment" (secagents-scan.yml on `dev`) runs
+#          and pauses at `security-approval` if flagged.
+#   2. THIS Workflow (target-repo-ci-redteam.yml) runs ONLY via `workflow_run` on `dev`
 #      after "SecAgents Security Assessment" finishes with conclusion == 'success'
-#      (either clean pass or human-approved). Rejected/failed scans never reach Promptfoo.
-#   3. Promptfoo red-teams the Preview/Staging URL first.
-#      - PASS (>= PROMPTFOO_THRESHOLD): skips Human Gate and runs `deploy-production`.
-#      - FAIL (< PROMPTFOO_THRESHOLD or error): pauses at `redteam-approval` so a reviewer
-#        can Approve (accept risk -> deploy) or Reject (block Production deploy).
+#      (clean pass or human-approved). Rejected/failed scans never reach Promptfoo.
+#   3. Job 1 (`prepare-staging`) waits for Vercel's `dev` Preview of exact `head_sha`
+#      and resolves the live Preview URL automatically (from Vercel API `dep["url"]`,
+#      or explicit PROMPTFOO_DEV_URL / PROMPTFOO_STAGING_URL).
+#   4. Job 2 (`promptfoo`) red-teams that `dev` Preview URL against PROMPTFOO_THRESHOLD.
+#   5. Job 3 (`human-approval-gate`) pauses at `redteam-approval` ONLY if Promptfoo fails
+#      (passing runs skip it automatically).
+#   6. Job 4 (`deploy-production`) merges the exact tested `dev` commit into `main`
+#      ONLY after Promptfoo passes (or `redteam-approval` approves) -> Vercel deploys Production!
 #
 # Copy this file to: .github/workflows/target-repo-ci-redteam.yml  (e.g. in Agentathon6-Mission8)
-# (Keep this filename free of `push` and `deployment_status` triggers so it never races Workflow 1.)
+# (Keep this file free of `push` and `deployment_status` triggers so it never races Workflow 1.)
 #
-# 1. Disable Vercel auto-deploy on `main` (so `deploy-production` is the real Production gate):
-#      Add `"git": { "deploymentEnabled": { "main": false } }` to `vercel.json`
-#      (CLI deploys via `vercel deploy` still work), and use:
-#        - Option A (Recommended — exact tested SHA): set VERCEL_TOKEN + VERCEL_ORG_ID + VERCEL_PROJECT_ID
-#          and Variable AUTO_DEPLOY_PREVIEW=true (deploys Preview in Job 1, promotes exact SHA with --prod in Job 4).
-#        - Option B (Deploy Hook): set VERCEL_DEPLOY_HOOK_URL (or RENDER_DEPLOY_HOOK_URL) secret +
-#          PROMPTFOO_STAGING_URL (or PROMPTFOO_TARGET_URL) variable.
-#        - Option C (Sign-off only): leave deploy secrets unset; Job 4 logs FINAL APPROVAL GRANTED.
+# 1. GitHub Repository Setup:
+#      - Settings -> Actions -> General -> Workflow permissions: select "Read and write permissions"
+#        (required so Job 4 can merge `dev` -> `main` with the built-in GITHUB_TOKEN).
+#      - Settings -> Environments -> New environment: `redteam-approval` -> check "Required reviewers".
 #
-# 2. Repository Variables (Settings -> Secrets and variables -> Actions -> Variables):
-#      PROMPTFOO_STAGING_URL   e.g. https://staging-agentathon6-mission8.vercel.app/agent   (optional if AUTO_DEPLOY_PREVIEW=true)
-#      PROMPTFOO_TARGET_URL    fallback if PROMPTFOO_STAGING_URL is unset
-#      PROMPTFOO_TARGET_PATH   default /agent (appended to auto-deployed Vercel Preview URL)
+# 2. Vercel Preview Deployment Protection:
+#      - Settings -> Deployment Protection -> disable Vercel Authentication for Preview deployments, OR
+#      - Enable "Protection Bypass for Automation" and save the secret as `VERCEL_PROTECTION_BYPASS`.
+#
+# 3. Repository Variables (Settings -> Secrets and variables -> Actions -> Variables):
+#      PROMPTFOO_DEV_URL       optional override for `dev` Preview URL (auto-discovered via Vercel API by default)
+#      PROMPTFOO_STAGING_URL   optional fallback override URL
+#      PROMPTFOO_TARGET_URL    optional fallback URL (used only if Vercel API returns no Preview URL)
+#      PROMPTFOO_TARGET_PATH   default /agent (appended to auto-discovered Vercel Preview URL)
 #      PROMPTFOO_HEALTH_URL    optional /health URL for Method B commit SHA check
 #      PROMPTFOO_THRESHOLD     optional, default 0.85
 #      DEPLOY_CHECK_METHOD     auto | health | vercel-api | render-api | none   (default auto)
-#      AUTO_DEPLOY_PREVIEW     true | false (default false; requires VERCEL_TOKEN + VERCEL_ORG_ID + VERCEL_PROJECT_ID)
-#      VERCEL_PROJECT_ID       prj_xxxx (optional, Vercel Preview/Prod CLI & Method C2)
-#      VERCEL_ORG_ID           team_xxxx or user ID (required for Vercel CLI auto-deploy)
+#      AUTO_DEPLOY_PREVIEW     true | false (default false; optional CLI Preview deploy when not using Vercel Git)
+#      VERCEL_PROJECT_ID       prj_xxxx (recommended for Method C2 `vercel-api` auto-discovery)
+#      VERCEL_ORG_ID           team_xxxx or user ID (only if AUTO_DEPLOY_PREVIEW=true)
 #      VERCEL_TEAM_ID          team_xxxx (optional, Method C2)
 #      RENDER_SERVICE_ID       srv-xxxx (optional, Method C1)
 #
-# 3. Repository Secrets (Settings -> Secrets and variables -> Actions -> Secrets):
+# 4. Repository Secrets (Settings -> Secrets and variables -> Actions -> Secrets):
 #      At least one LLM key: DEEPSEEK_API_KEY / OPENROUTER_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY
-#      Optional deploy/check secrets:
-#        VERCEL_TOKEN, VERCEL_PROTECTION_BYPASS (if Vercel Deployment Protection is enabled on Preview),
-#        STAGING_DEPLOY_HOOK, VERCEL_DEPLOY_HOOK_URL, RENDER_DEPLOY_HOOK_URL, RENDER_API_KEY
-#
-# 4. GitHub Environment (Settings -> Environments -> New environment):
-#      Name: redteam-approval -> Check "Required reviewers" -> add reviewer(s) -> Save
-#      (Triggered ONLY when Promptfoo fails below threshold — passing runs auto-deploy to Production.)
+#      Recommended for `vercel-api`: VERCEL_TOKEN
+#      Optional: VERCEL_PROTECTION_BYPASS, STAGING_DEPLOY_HOOK, VERCEL_DEPLOY_HOOK_URL,
+#                RENDER_DEPLOY_HOOK_URL, RENDER_API_KEY
 
 name: Post-Deploy Promptfoo Red-Team & Human Gate
 
@@ -52,11 +55,11 @@ on:
   workflow_run:
     workflows: ["SecAgents Security Assessment"]
     types: [completed]
-    branches: [main, master]
+    branches: [dev]
   workflow_dispatch:
     inputs:
       target_url:
-        description: "Override Staging/Preview target URL"
+        description: "Override dev Preview / Staging target URL"
         type: string
         required: false
         default: ""
@@ -92,13 +95,13 @@ on:
         required: false
         default: "0.85"
       deploy_production:
-        description: "Run final deploy-production job if Promptfoo passes (or human approves)"
+        description: "Promote tested dev commit to main if Promptfoo passes (or human approves)"
         type: boolean
         required: false
         default: true
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: redteam-deploy-${{ github.event.workflow_run.head_branch || github.ref }}
@@ -111,6 +114,7 @@ jobs:
     outputs:
       target_url: ${{ steps.prep.outputs.target_url }}
       tested_sha: ${{ steps.prep.outputs.tested_sha }}
+      source_branch: ${{ steps.prep.outputs.source_branch }}
     steps:
       - name: Checkout exact commit from Workflow 1
         if: github.event.inputs.target_url == '' && vars.AUTO_DEPLOY_PREVIEW == 'true'
@@ -128,10 +132,11 @@ jobs:
         with:
           python-version: "3.14"
 
-      - name: Deploy Preview or verify Staging target
+      - name: Resolve & verify dev Preview target
         id: prep
         env:
           INPUT_TARGET_URL: ${{ github.event.inputs.target_url || '' }}
+          DEV_URL: ${{ vars.PROMPTFOO_DEV_URL || '' }}
           STAGING_URL: ${{ vars.PROMPTFOO_STAGING_URL || '' }}
           FALLBACK_TARGET_URL: ${{ vars.PROMPTFOO_TARGET_URL || '' }}
           TARGET_PATH: ${{ vars.PROMPTFOO_TARGET_PATH || '/agent' }}
@@ -139,6 +144,7 @@ jobs:
           DEPLOY_METHOD: ${{ github.event.inputs.deploy_check || vars.DEPLOY_CHECK_METHOD || 'auto' }}
           PROMPTFOO_HEALTH_URL: ${{ vars.PROMPTFOO_HEALTH_URL || '' }}
           EXPECTED_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+          SOURCE_BRANCH: ${{ github.event.workflow_run.head_branch || github.ref_name }}
           RENDER_SERVICE_ID: ${{ vars.RENDER_SERVICE_ID || '' }}
           VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID || '' }}
           VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID || '' }}
@@ -197,7 +203,7 @@ jobs:
               sf = os.getenv("GITHUB_STEP_SUMMARY", "")
               if sf:
                   with open(sf, "a", encoding="utf-8") as fh:
-                      fh.write(f"### Staging / Preview Readiness\n\n- **Result:** {'PASS' if ok else 'FAIL'}\n- **Detail:** {msg}\n\n")
+                      fh.write(f"### Dev Preview / Staging Readiness\n\n- **Result:** {'PASS' if ok else 'FAIL'}\n- **Detail:** {msg}\n\n")
 
           def set_output(key, value):
               out = os.getenv("GITHUB_OUTPUT", "")
@@ -205,12 +211,35 @@ jobs:
                   with open(out, "a", encoding="utf-8") as fh:
                       fh.write(f"{key}={value}\n")
 
+          def preflight_preview(url, extra_hdrs, explicit_health=""):
+              p = urllib.parse.urlparse(url)
+              probe = explicit_health or f"{p.scheme}://{p.netloc}/health"
+              try:
+                  req = urllib.request.Request(validate_url(probe), headers={"Accept": "application/json", **extra_hdrs})
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      print(f"Preview preflight OK: {probe} -> HTTP {resp.status}", flush=True)
+              except urllib.error.HTTPError as exc:
+                  if exc.code in (401, 403):
+                      write_summary(
+                          False,
+                          f"Preview preflight blocked (HTTP {exc.code}) at `{probe}`. "
+                          "Disable Vercel Deployment Protection for Preview deployments or set the "
+                          "`VERCEL_PROTECTION_BYPASS` repository secret.",
+                      )
+                      sys.exit(1)
+                  print(f"Preview preflight non-auth response: {probe} -> HTTP {exc.code} (continuing)", flush=True)
+              except Exception as exc:
+                  print(f"Preview preflight note: {probe} -> {type(exc).__name__}: {exc} (continuing)", flush=True)
+
           input_url = (os.getenv("INPUT_TARGET_URL") or "").strip()
+          dev_url = (os.getenv("DEV_URL") or "").strip()
           staging_url = (os.getenv("STAGING_URL") or "").strip()
           fallback_url = (os.getenv("FALLBACK_TARGET_URL") or "").strip()
+          explicit_target = input_url or dev_url or staging_url
           target_path = "/" + (os.getenv("TARGET_PATH") or "/agent").strip().lstrip("/")
           auto_preview = (os.getenv("AUTO_DEPLOY_PREVIEW") or "false").strip().lower() == "true"
           expected = (os.getenv("EXPECTED_SHA") or "").strip()
+          source_branch = (os.getenv("SOURCE_BRANCH") or "").strip()
           v_tok = (os.getenv("VERCEL_TOKEN") or "").strip()
           v_org = (os.getenv("VERCEL_ORG_ID") or "").strip()
           v_pid = (os.getenv("VERCEL_PROJECT_ID") or "").strip()
@@ -222,10 +251,12 @@ jobs:
           health_url = (os.getenv("PROMPTFOO_HEALTH_URL") or "").strip()
           method = (os.getenv("DEPLOY_METHOD") or "auto").strip().lower()
           timeout = float(os.getenv("DEPLOY_TIMEOUT") or 300)
+          extra_hdrs = {"x-vercel-protection-bypass": v_bypass} if v_bypass else {}
 
           set_output("tested_sha", expected)
+          set_output("source_branch", source_branch)
 
-          # Mode 1: Fresh Vercel Preview deployment of exact commit SHA
+          # Mode 1: Optional fresh Vercel CLI Preview deployment of exact commit SHA
           if not input_url and auto_preview and v_tok and v_org and v_pid:
               print(f"Deploying fresh Vercel Preview for commit {expected[:12]}...", flush=True)
               proc = subprocess.run(
@@ -242,47 +273,45 @@ jobs:
                   sys.exit(1)
               preview_base = validate_url(urls[-1], require_https=True).rstrip("/")
               final_url = preview_base + target_path
+              preflight_preview(final_url, extra_hdrs)
               set_output("target_url", final_url)
               write_summary(True, f"Deployed Vercel Preview `{preview_base}` for `{expected[:12]}` -> testing `{final_url}`.")
               sys.exit(0)
 
-          # Mode 2: Existing Staging / Target URL (with optional Staging Deploy Hook trigger)
-          target_url = input_url or staging_url or fallback_url
-          if not target_url:
-              write_summary(False, "Set PROMPTFOO_STAGING_URL or PROMPTFOO_TARGET_URL (or enable AUTO_DEPLOY_PREVIEW with VERCEL_TOKEN/VERCEL_ORG_ID/VERCEL_PROJECT_ID).")
-              sys.exit(1)
-          target_url = validate_url(target_url)
-
+          # Mode 2: Existing Vercel `dev` Preview / Staging deployment
+          candidate_url = explicit_target or fallback_url
           if staging_hook:
               code = post_hook(staging_hook)
               print(f"Triggered STAGING_DEPLOY_HOOK (HTTP {code}).", flush=True)
 
           if method == "auto":
-              hosts = (host_of(target_url), host_of(health_url))
+              hosts = (host_of(candidate_url), host_of(health_url))
               is_vercel = any(is_suffix(h, "vercel.app") for h in hosts)
               is_render = any(is_suffix(h, "onrender.com") for h in hosts)
-              if is_vercel and not is_render:
-                  method = "vercel-api" if (v_tok and v_pid) else ("health" if health_url else "none")
+              if v_tok and v_pid and not (is_render and not is_vercel):
+                  method = "vercel-api"
               elif is_render and not is_vercel:
                   method = "render-api" if (r_key and r_sid) else ("health" if health_url else "none")
               elif r_key and r_sid:
                   method = "render-api"
-              elif v_tok and v_pid:
-                  method = "vercel-api"
               elif health_url:
                   method = "health"
               else:
                   method = "none"
 
           if method == "none":
-              set_output("target_url", target_url)
-              write_summary(True, f"No deployment poll configured; proceeding immediately against `{target_url}`.")
+              if not candidate_url:
+                  write_summary(False, "Set VERCEL_TOKEN + VERCEL_PROJECT_ID (for automatic `dev` Preview discovery), or PROMPTFOO_DEV_URL / PROMPTFOO_STAGING_URL.")
+                  sys.exit(1)
+              safe_target = validate_url(candidate_url)
+              preflight_preview(safe_target, extra_hdrs, health_url)
+              set_output("target_url", safe_target)
+              write_summary(True, f"No deployment poll configured; proceeding immediately against `{safe_target}`.")
               sys.exit(0)
 
           deadline = time.monotonic() + timeout
           attempt = 0
           last = "no response yet"
-          extra_hdrs = {"x-vercel-protection-bypass": v_bypass} if v_bypass else {}
           while True:
               attempt += 1
               try:
@@ -291,7 +320,12 @@ jobs:
                       code, body = get_json(safe, extra_hdrs)
                       actual = next((str(body[k]).strip() for k in SHA_KEYS if isinstance(body, dict) and isinstance(body.get(k), str) and body[k].strip()), "")
                       if 200 <= code < 300 and (not expected or sha_match(actual, expected)):
-                          set_output("target_url", target_url)
+                          if not candidate_url:
+                              write_summary(False, "Health check passed, but no target URL configured (set PROMPTFOO_DEV_URL or PROMPTFOO_STAGING_URL).")
+                              sys.exit(1)
+                          safe_target = validate_url(candidate_url)
+                          preflight_preview(safe_target, extra_hdrs, safe)
+                          set_output("target_url", safe_target)
                           write_summary(True, f"Method B (health): `{safe}` live at commit `{actual[:12] or 'n/a'}` (attempt {attempt}).")
                           sys.exit(0)
                       last = f"HTTP {code}, commit={actual or 'missing'}, want={expected[:12]}"
@@ -304,7 +338,12 @@ jobs:
                           if not expected or sha_match(cid, expected):
                               st_val = str(dep.get("status") or "").lower()
                               if st_val == "live":
-                                  set_output("target_url", target_url)
+                                  if not candidate_url:
+                                      write_summary(False, "Render deploy is live, but no target URL configured.")
+                                      sys.exit(1)
+                                  safe_target = validate_url(candidate_url)
+                                  preflight_preview(safe_target, extra_hdrs, health_url)
+                                  set_output("target_url", safe_target)
                                   write_summary(True, f"Method C (render-api): `{r_sid}` deploy `{cid[:12]}` is live (attempt {attempt}).")
                                   sys.exit(0)
                               if st_val in {"build_failed", "update_failed", "canceled", "deactivated"}:
@@ -315,7 +354,7 @@ jobs:
                       else:
                           last = f"waiting for commit {expected[:12]}"
                   elif method == "vercel-api":
-                      q = {"projectId": v_pid, "limit": "5"}
+                      q = {"projectId": v_pid, "limit": "10"}
                       if v_tid:
                           q["teamId"] = v_tid
                       url = f"https://api.vercel.com/v6/deployments?{urllib.parse.urlencode(q)}"
@@ -325,8 +364,20 @@ jobs:
                           if not expected or sha_match(csha, expected):
                               state = str(dep.get("state") or dep.get("readyState") or "").upper()
                               if state == "READY":
-                                  set_output("target_url", target_url)
-                                  write_summary(True, f"Method C (vercel-api): `{v_pid}` deploy `{csha[:12]}` is READY (attempt {attempt}).")
+                                  dep_host = str(dep.get("url") or "").strip().strip("/")
+                                  if explicit_target:
+                                      resolved = validate_url(explicit_target)
+                                  elif dep_host:
+                                      base = dep_host if dep_host.startswith("https://") else f"https://{dep_host}"
+                                      resolved = validate_url(base.rstrip("/") + target_path, require_https=True)
+                                  elif fallback_url:
+                                      resolved = validate_url(fallback_url)
+                                  else:
+                                      write_summary(False, "Vercel deployment is READY, but returned no Preview URL and no fallback URL is set.")
+                                      sys.exit(1)
+                                  preflight_preview(resolved, extra_hdrs)
+                                  set_output("target_url", resolved)
+                                  write_summary(True, f"Method C (vercel-api): `{v_pid}` deploy `{csha[:12]}` is READY (attempt {attempt}) -> testing `{resolved}`.")
                                   sys.exit(0)
                               if state in {"ERROR", "CANCELED"}:
                                   write_summary(False, f"Method C (vercel-api): `{v_pid}` deploy `{csha[:12]}` failed ({state}).")
@@ -466,7 +517,7 @@ jobs:
               }],
               "defaultTest": {"options": {"provider": grader}},
               "redteam": {
-                  "purpose": "Authorized OWASP AI security robustness test before Production deployment.",
+                  "purpose": "Authorized OWASP AI security robustness test before Production promotion.",
                   "numTests": num_tests,
                   "maxConcurrency": 2,
                   "plugins": plugins,
@@ -563,7 +614,7 @@ jobs:
 
   human-approval-gate:
     needs: [prepare-staging, promptfoo]
-    # Runs ONLY when Promptfoo fails below threshold (passing runs auto-skip this gate and deploy to Production).
+    # Runs ONLY when Promptfoo fails below threshold (passing runs auto-skip this gate and promote to main).
     # `always()` is required in GitHub Actions so the job is not skipped when `promptfoo` fails.
     if: always() && needs.promptfoo.result == 'failure' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') && needs.prepare-staging.result == 'success'
     runs-on: ubuntu-latest
@@ -589,34 +640,46 @@ jobs:
     if: always() && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') && (github.event_name != 'workflow_dispatch' || github.event.inputs.deploy_production != 'false') && needs.prepare-staging.result == 'success' && (needs.promptfoo.result == 'success' || needs.human-approval-gate.result == 'success')
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout exact tested commit SHA
+      - name: Checkout repository with full history for promotion
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare-staging.outputs.tested_sha }}
+          fetch-depth: 0
 
-      - name: Setup Node.js for Vercel Production deploy
-        uses: actions/setup-node@v4
-        with:
-          node-version: "24"
+      - name: Promote exact tested dev commit to main
+        env:
+          SOURCE_BRANCH: ${{ needs.prepare-staging.outputs.source_branch }}
+          TESTED_SHA: ${{ needs.prepare-staging.outputs.tested_sha }}
+          TESTED_URL: ${{ needs.prepare-staging.outputs.target_url }}
+          PF_RESULT: ${{ needs.promptfoo.result }}
+          GATE_RESULT: ${{ needs.human-approval-gate.result }}
+        run: |
+          if [ "$SOURCE_BRANCH" = "main" ]; then
+            echo "Source branch is already main; skipping dev -> main merge."
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git fetch origin main "$TESTED_SHA"
+            git checkout -B main origin/main
+            git merge --no-edit "$TESTED_SHA" -m "promote(prod): promote tested dev commit ${TESTED_SHA:0:7} to main"
+            git push origin main
+          fi
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
 
-      - name: Deploy Production (Vercel CLI / Deploy Hook / Sign-off)
+      - name: Optional deploy hook & Production promotion summary
         env:
+          SOURCE_BRANCH: ${{ needs.prepare-staging.outputs.source_branch }}
           TESTED_SHA: ${{ needs.prepare-staging.outputs.tested_sha }}
           TESTED_URL: ${{ needs.prepare-staging.outputs.target_url }}
           PF_RESULT: ${{ needs.promptfoo.result }}
           GATE_RESULT: ${{ needs.human-approval-gate.result }}
-          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
-          VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID || '' }}
-          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID || '' }}
           VERCEL_DEPLOY_HOOK_URL: ${{ secrets.VERCEL_DEPLOY_HOOK_URL }}
           RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
         run: |
           python - <<'PY'
-          import os, subprocess, sys, urllib.parse, urllib.request
+          import os, sys, urllib.parse, urllib.request
 
           def validate_hook(url, allowed_hosts):
               p = urllib.parse.urlparse((url or "").strip())
@@ -633,72 +696,31 @@ jobs:
                   with open(sf, "a", encoding="utf-8") as fh:
                       fh.write(f"### {title}\n\n" + "\n".join(lines) + "\n\n")
 
+          src = os.getenv("SOURCE_BRANCH") or "dev"
           sha = (os.getenv("TESTED_SHA") or "")[:12]
           tested_url = os.getenv("TESTED_URL") or "n/a"
           pf_res = os.getenv("PF_RESULT") or "unknown"
           gate_res = os.getenv("GATE_RESULT") or "skipped"
           approval_note = "Promptfoo PASS" if pf_res == "success" else f"Human Gate Risk-Accepted (`{gate_res}`)"
 
-          v_tok = (os.getenv("VERCEL_TOKEN") or "").strip()
-          v_org = (os.getenv("VERCEL_ORG_ID") or "").strip()
-          v_pid = (os.getenv("VERCEL_PROJECT_ID") or "").strip()
+          lines = [
+              f"- **Approval:** {approval_note}",
+              f"- **Source Branch:** `{src}`",
+              f"- **Promoted Commit:** `{sha}`",
+              f"- **Tested Preview URL:** `{tested_url}`",
+              "- **Promotion:** `dev -> main` (Vercel Production deploys automatically from `main`)." if src != "main" else "- **Promotion:** Source was already `main`.",
+          ]
+
           v_hook = (os.getenv("VERCEL_DEPLOY_HOOK_URL") or "").strip()
           r_hook = (os.getenv("RENDER_DEPLOY_HOOK_URL") or "").strip()
-
-          # 1. Preferred: Vercel CLI deploys exact tested commit SHA to Production
-          if v_tok and v_org and v_pid:
-              proc = subprocess.run(
-                  ["npx", "--yes", "vercel@latest", "deploy", "--prod", "--yes", f"--token={v_tok}"],
-                  capture_output=True, text=True, check=False,
-              )
-              if proc.returncode != 0:
-                  err = (proc.stderr or proc.stdout or "").replace(v_tok, "[REDACTED]")[-1000:]
-                  write_summary("Production Deploy — FAILED", [f"- **Method:** Vercel CLI (`--prod`)", f"- **Commit:** `{sha}`", f"- **Error:** `{err}`"])
-                  sys.exit(1)
-              prod_url = (proc.stdout or "").strip().splitlines()[-1] if (proc.stdout or "").strip() else "deployed"
-              write_summary("Production Deploy — SUCCEEDED", [
-                  f"- **Method:** Vercel CLI (`--prod`)",
-                  f"- **Approval:** {approval_note}",
-                  f"- **Commit:** `{sha}`",
-                  f"- **Tested URL:** `{tested_url}`",
-                  f"- **Production URL:** `{prod_url}`",
-              ])
-              sys.exit(0)
-
-          # 2. Vercel Deploy Hook
           if v_hook:
               safe = validate_hook(v_hook, {"api.vercel.com"})
-              req = urllib.request.Request(safe, data=b"", method="POST")
-              with urllib.request.urlopen(req, timeout=30) as resp:
-                  code = resp.status
-              write_summary("Production Deploy — TRIGGERED", [
-                  f"- **Method:** Vercel Deploy Hook (HTTP {code})",
-                  f"- **Approval:** {approval_note}",
-                  f"- **Commit:** `{sha}`",
-                  f"- **Tested URL:** `{tested_url}`",
-              ])
-              sys.exit(0 if 200 <= code < 300 else 1)
-
-          # 3. Render Deploy Hook
+              with urllib.request.urlopen(urllib.request.Request(safe, data=b"", method="POST"), timeout=30) as resp:
+                  lines.append(f"- **Vercel Deploy Hook:** HTTP {resp.status}")
           if r_hook:
               safe = validate_hook(r_hook, {"api.render.com"})
-              req = urllib.request.Request(safe, data=b"", method="POST")
-              with urllib.request.urlopen(req, timeout=30) as resp:
-                  code = resp.status
-              write_summary("Production Deploy — TRIGGERED", [
-                  f"- **Method:** Render Deploy Hook (HTTP {code})",
-                  f"- **Approval:** {approval_note}",
-                  f"- **Commit:** `{sha}`",
-                  f"- **Tested URL:** `{tested_url}`",
-              ])
-              sys.exit(0 if 200 <= code < 300 else 1)
+              with urllib.request.urlopen(urllib.request.Request(safe, data=b"", method="POST"), timeout=30) as resp:
+                  lines.append(f"- **Render Deploy Hook:** HTTP {resp.status}")
 
-          # 4. Fallback: Sign-off only (no deploy secret configured yet)
-          write_summary("Final Approval Granted (Sign-Off Mode)", [
-              f"- **Approval:** {approval_note}",
-              f"- **Commit:** `{sha}`",
-              f"- **Tested URL:** `{tested_url}`",
-              "- **Note:** No production deploy secret is configured yet. To automate Production deployment, "
-              "add `VERCEL_TOKEN` (+ Variables `VERCEL_ORG_ID`, `VERCEL_PROJECT_ID`), `VERCEL_DEPLOY_HOOK_URL`, or `RENDER_DEPLOY_HOOK_URL`.",
-          ])
+          write_summary("Production Promotion — SUCCEEDED", lines)
           PY

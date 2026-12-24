@@ -31,6 +31,7 @@ concurrency:
 permissions:
   contents: read
   pull-requests: write
+  statuses: write
 
 jobs:
   security-assessment:
@@ -52,6 +53,35 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Ensure Draft PR (dev -> main) & mark gate pending
+        if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          PR_JSON=$(gh pr list --repo "$REPO" --base main --head dev --state open --json number,isDraft --jq '.[0] // empty' || true)
+          if [ -z "$PR_JSON" ]; then
+            echo "Creating Draft PR dev -> main..."
+            gh pr create --repo "$REPO" --draft --base main --head dev \
+              --title "Promote dev to main" \
+              --body "Automated promotion PR created on push to \`dev\`. Kept as **Draft** until both \`SecAgents Security Assessment\` and \`Promptfoo Red-Team Gate\` pass (or are approved) and all review comments are resolved. Merge manually to deploy Production on Vercel." || true
+          else
+            PR_NUM=$(echo "$PR_JSON" | jq -r '.number')
+            IS_DRAFT=$(echo "$PR_JSON" | jq -r '.isDraft')
+            echo "Found open PR #${PR_NUM} (isDraft=${IS_DRAFT})."
+            if [ "$IS_DRAFT" = "false" ]; then
+              echo "Returning PR #${PR_NUM} to Draft while new dev commit is scanned..."
+              gh pr ready --repo "$REPO" --undo "$PR_NUM" || true
+            fi
+          fi
+          gh api -X POST "repos/${REPO}/statuses/${SHA}" \
+            -f state="pending" \
+            -f context="Promptfoo Red-Team Gate" \
+            -f description="Waiting for SecAgents Security Assessment..." \
+            -f target_url="$RUN_URL" || true
 
       - name: Resolve workflow configuration
         id: config
@@ -95,11 +125,26 @@ jobs:
           if-no-files-found: ignore
 
       - name: Comment summary on pull request
-        if: always() && github.event_name == 'pull_request' && hashFiles('reports/secagents-report.md') != ''
+        if: always() && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/dev')) && hashFiles('reports/secagents-report.md') != ''
         uses: actions/github-script@v7
         with:
           script: |
             const fs = require('fs');
+            let issueNumber = context.issue && context.issue.number;
+            if (!issueNumber) {
+              const { data: prs } = await github.rest.pulls.list({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                head: `${context.repo.owner}:dev`,
+                base: 'main',
+                state: 'open',
+              });
+              if (!prs.length) {
+                console.log('No open dev -> main PR found; skipping PR comment.');
+                return;
+              }
+              issueNumber = prs[0].number;
+            }
             const marker = '<!-- secagents-mcp-report -->';
             const risk = '${{ steps.scan.outputs.overall_risk }}' || 'UNKNOWN';
             const crit = '${{ steps.scan.outputs.critical_count }}' || '0';
@@ -140,7 +185,7 @@ jobs:
             const { data: comments } = await github.rest.issues.listComments({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              issue_number: context.issue.number,
+              issue_number: issueNumber,
             });
             const existing = comments.find(c => c.body && c.body.includes(marker));
             if (existing) {
@@ -154,7 +199,7 @@ jobs:
               await github.rest.issues.createComment({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
-                issue_number: context.issue.number,
+                issue_number: issueNumber,
                 body,
               });
             }
@@ -268,12 +313,40 @@ jobs:
           FALLBACK_LOW: ${{ needs.security-assessment.outputs.low_count }}
         run: python scripts/post_approval_notify.py
 
+      - name: Mark Promptfoo Red-Team Gate status failed (rejected)
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/dev'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh api -X POST "repos/${REPO}/statuses/${SHA}" \
+            -f state="failure" \
+            -f context="Promptfoo Red-Team Gate" \
+            -f description="Blocked: SecAgents Security Assessment rejected" \
+            -f target_url="$RUN_URL" || true
+
   strict-policy-fail:
     name: Security Policy Gate (Fail on CRITICAL/HIGH)
     needs: security-assessment
     if: needs.security-assessment.outputs.has_blocking_findings == 'true' && needs.security-assessment.outputs.gate_mode == 'strict-fail'
     runs-on: ubuntu-latest
     steps:
+      - name: Mark Promptfoo Red-Team Gate status failed (strict policy)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh api -X POST "repos/${REPO}/statuses/${SHA}" \
+            -f state="failure" \
+            -f context="Promptfoo Red-Team Gate" \
+            -f description="Blocked: SecAgents strict-fail policy triggered" \
+            -f target_url="$RUN_URL" || true
+
       - name: Fail check due to CRITICAL/HIGH findings
         run: |
           {

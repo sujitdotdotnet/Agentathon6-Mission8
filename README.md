@@ -97,30 +97,37 @@ Anyone who opens a public app uses your key's quota, so always set `APP_PASSWORD
 
 ## CI/CD Security & Red-Team Pipeline
 
-Two GitHub Actions workflows run sequentially on changes to `main`:
+Two GitHub Actions workflows run sequentially on a **PR-gated `dev → main` flow** (zero auto-merge to `main`):
 
 ```text
-push / PR to main
+push to `dev` (or PR to `main`)
+  ├─ Vercel deploys `dev` → Preview URL (Production on `main` stays untouched)
   └─▶ 1. SecAgents Security Assessment (.github/workflows/secagents-scan.yml)
-          ├─ Runs all SecAgents MCP tools & uploads MD, JSON, DOCX, XLSX, PDF, PPTX
+          ├─ On `dev` push: creates/re-drafts Draft PR (`dev → main`) & sets
+          │  Commit Status `Promptfoo Red-Team Gate = pending`
+          ├─ Runs all SecAgents MCP tools, uploads MD/JSON/DOCX/XLSX/PDF/PPTX & comments on PR
           ├─ On CRITICAL/HIGH (default human-approval mode): pauses at `security-approval`
           │    ├─ Approve → Jira ticket (gate-approved) + Slack alert → PASS
-          │    └─ Reject  → `human-rejection-notify` → Jira [REJECTED] + Slack alert → FAIL
+          │    └─ Reject  → `human-rejection-notify` → Jira [REJECTED] + Slack alert
+          │                 + sets `Promptfoo Red-Team Gate = failure` → FAIL
           └─▶ 2. Post-Deploy Promptfoo Red-Team & Human Gate (.github/workflows/target-repo-ci-redteam.yml)
-                  ├─ Triggered via `workflow_run` ONLY when Workflow 1 succeeds
-                  ├─ prepare-staging → promptfoo (uploads promptfoo-redteam-results)
+                  ├─ Triggered via `workflow_run` on `dev` ONLY when Workflow 1 succeeds
+                  ├─ `prepare-staging` → waits for Vercel `dev` Preview of exact `head_sha`
+                  ├─ `promptfoo` → red-teams Preview URL, comments on PR, uploads `promptfoo-redteam-results`,
+                  │  sets Commit Status `Promptfoo Red-Team Gate` (`success` / `failure`)
                   ├─ On FAIL (< PROMPTFOO_THRESHOLD): pauses at `redteam-approval`
-                  └─ deploy-production (Vercel CLI --prod, deploy hook, or sign-off mode)
+                  └─ `pr-merge-readiness` → marks Draft PR **Ready for review**, checks unresolved
+                     PR review threads; human manually clicks **Merge pull request** → Vercel deploys `main`
 ```
 
 ### Workflow 1: Automated Security Assessment (`secagents-scan.yml`)
 
-Every push and pull request targeting `main` (plus `workflow_dispatch`) connects to the SecAgents MCP server (`https://secagents-mcp.onrender.com/mcp`) via `scripts/run_secagents_mcp.py`, runs `run_assessment` (auto-parsing `uv.lock` into pinned requirements when `requirements.txt` is absent) plus follow-up tools (`get_assessment_summary`, `get_findings`, `get_correlation`, `get_critic_review`, `get_compliance`, `get_incident_steps`, `get_containment_actions`, and `check_known_exploited` for discovered CVEs), and publishes:
+Triggers on `push` to `dev`, `pull_request` to `main`, and `workflow_dispatch`. On `dev` pushes it automatically opens a **Draft PR (`dev → main`)** (or returns an existing open PR back to Draft while scanning) and sets Commit Status **`Promptfoo Red-Team Gate`** to `pending` (switching to `failure` on rejection or `strict-fail`). It connects to the SecAgents MCP server (`https://secagents-mcp.onrender.com/mcp`) via `scripts/run_secagents_mcp.py`, runs `run_assessment` (auto-parsing `uv.lock` into pinned requirements when `requirements.txt` is absent) plus follow-up tools (`get_assessment_summary`, `get_findings`, `get_correlation`, `get_critic_review`, `get_compliance`, `get_incident_steps`, `get_containment_actions`, and `check_known_exploited` for discovered CVEs), and publishes:
 
 - Full Markdown assessment report in the **Actions Job Summary**
 - Downloadable **`secagents-reports-<sha>`** artifact containing **all 6 report formats**:
   `MD`, `JSON`, `DOCX`, `XLSX`, `PDF` (native from SecAgents MCP) and `PPTX` (5-slide executive deck built with `python-pptx`)
-- Sticky summary comment on pull requests (when opened or updated)
+- Sticky summary comment on the open `dev → main` PR (for both `pull_request` runs and `push` to `dev`)
 
 #### One-time setup (Workflow 1)
 
@@ -157,18 +164,23 @@ When `CRITICAL` or `HIGH` findings are detected in `human-approval` mode (or whe
 
 ### Workflow 2: Post-Deploy Promptfoo Red-Team & Human Gate (`target-repo-ci-redteam.yml`)
 
-Runs strictly **after** `SecAgents Security Assessment` completes with `conclusion == 'success'` (or manually via `workflow_dispatch`).
+Runs strictly via `workflow_run` on `dev` **after** `SecAgents Security Assessment` completes with `conclusion == 'success'` (or manually via `workflow_dispatch`). Rejected or failed scans never reach Promptfoo.
 
 | Job | What it does |
 | --- | --- |
-| `prepare-staging` | Optionally deploys a fresh Vercel Preview (`AUTO_DEPLOY_PREVIEW=true`), or polls readiness via `health`, `vercel-api`, `render-api`, or `none`. |
-| `promptfoo` | Picks the first working grader key (`deepseek → openrouter → openai → anthropic → gemini`), runs Promptfoo red-team probes against the staging/target URL, posts a summary table, checks `PROMPTFOO_THRESHOLD` (default `0.85`), and uploads **`promptfoo-redteam-results`** (`promptfoo_report.json`). |
-| `human-approval-gate` | Runs **only** when `promptfoo` fails below threshold; pauses at the **`redteam-approval`** GitHub Environment so a reviewer can accept risk (Approve) or block release (Reject). |
-| `deploy-production` | Runs when `promptfoo` passes or `redteam-approval` is approved. Deploys via Vercel CLI (`--prod` for exact tested SHA), Vercel/Render Deploy Hook, or logs Sign-Off mode if no deploy secrets are set. |
+| `prepare-staging` | Waits for Vercel's `dev` Preview of the exact `head_sha` (auto-resolving `dep["url"]` + `PROMPTFOO_TARGET_PATH` via Vercel API), polls via `health` / `render-api`, or optionally deploys a Preview (`AUTO_DEPLOY_PREVIEW=true`). |
+| `promptfoo` | Picks the first working grader key (`deepseek → openrouter → openai → anthropic → gemini`), red-teams the `dev` Preview URL, posts/updates a sticky PR comment with pass/fail counts and failed probe observations, uploads **`promptfoo-redteam-results`** (`promptfoo_report.json`), and sets Commit Status **`Promptfoo Red-Team Gate`** (`success` or `failure`). |
+| `human-approval-gate` | Runs **only** when `promptfoo` fails below `PROMPTFOO_THRESHOLD` (default `0.85`). Pauses at the **`redteam-approval`** GitHub Environment; approving accepts risk, sets `Promptfoo Red-Team Gate = success`, and comments on the PR. |
+| `pr-merge-readiness` | Never pushes to or auto-merges into `main`. Marks the Draft PR **Ready for review**, checks for unresolved PR review threads via GraphQL, and summarizes merge readiness so a human clicks **Merge pull request** → Vercel deploys Production on `main`. |
 
-- **Environment:** Create **`redteam-approval`** under **Settings → Environments** with required reviewers.
-- **Key Secrets:** At least one LLM grader key (`DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `GEMINI_API_KEY`). Optional: `VERCEL_TOKEN`, `VERCEL_PROTECTION_BYPASS`, `STAGING_DEPLOY_HOOK`, `VERCEL_DEPLOY_HOOK_URL`, `RENDER_DEPLOY_HOOK_URL`, `RENDER_API_KEY`.
-- **Key Variables:** `PROMPTFOO_STAGING_URL` / `PROMPTFOO_TARGET_URL`, `PROMPTFOO_TARGET_PATH` (default `/agent`), `PROMPTFOO_HEALTH_URL`, `PROMPTFOO_THRESHOLD` (default `0.85`), `DEPLOY_CHECK_METHOD` (`auto`), `AUTO_DEPLOY_PREVIEW` (`false`), `VERCEL_ORG_ID`, `VERCEL_PROJECT_ID`, `VERCEL_TEAM_ID`, `RENDER_SERVICE_ID`.
+#### GitHub & Vercel setup checklist (Workflow 2)
+
+- **Actions workflow permissions:** Under **Settings → Actions → General**, select **Read and write permissions** and check **Allow GitHub Actions to create and approve pull requests**.
+- **Environments:** Create **`security-approval`** and **`redteam-approval`** under **Settings → Environments** with required reviewers.
+- **Branch protection on `main`:** Require a pull request before merging, require conversation resolution before merging, and require status checks **`Run SecAgents MCP Assessment`** and **`Promptfoo Red-Team Gate`**.
+- **Vercel Preview Deployment Protection:** Disable Vercel Authentication for Preview deployments, **or** enable **Protection Bypass for Automation** and save the secret as `VERCEL_PROTECTION_BYPASS`.
+- **Secrets:** At least one LLM grader key (`DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `GEMINI_API_KEY`). Recommended for `vercel-api` auto-discovery: `VERCEL_TOKEN`. Optional: `VERCEL_PROTECTION_BYPASS`, `STAGING_DEPLOY_HOOK`, `RENDER_API_KEY`.
+- **Variables:** `PROMPTFOO_DEV_URL` (optional override for `dev` Preview), `PROMPTFOO_STAGING_URL` / `PROMPTFOO_TARGET_URL` (fallbacks), `PROMPTFOO_TARGET_PATH` (default `/agent`), `PROMPTFOO_HEALTH_URL`, `PROMPTFOO_THRESHOLD` (default `0.85`), `DEPLOY_CHECK_METHOD` (`auto` | `health` | `vercel-api` | `render-api` | `none`), `AUTO_DEPLOY_PREVIEW` (`false`), `VERCEL_PROJECT_ID`, `VERCEL_ORG_ID`, `VERCEL_TEAM_ID`, `RENDER_SERVICE_ID`.
 
 ## Red-Teaming `05-llm-judge` & Claims Agent (SecAgents / Promptfoo)
 
@@ -267,8 +279,8 @@ Vercel hosts the lightweight REST API (`api/index.py` → `redteam_api.py`), whi
 | `api/index.py` | Vercel Python serverless entrypoint exporting `redteam_api:app` |
 | `vercel.json` / `.vercelignore` | Vercel build config (`requirements-api.txt` install, `maxDuration: 60`, bundle exclusions) |
 | `render.yaml` / `requirements-api.txt` | Render Blueprint & slim API dependency list |
-| `.github/workflows/secagents-scan.yml` | Workflow 1: SecAgents MCP scan, 6 report formats, `security-approval` gate → Jira/Slack |
-| `.github/workflows/target-repo-ci-redteam.yml` | Workflow 2: Chained Promptfoo red-team scan, `redteam-approval` gate → Production deploy |
+| `.github/workflows/secagents-scan.yml` | Workflow 1: Runs on `dev` push / PR to `main`, creates Draft PR, runs SecAgents MCP scan (6 reports), sets `Promptfoo Red-Team Gate` status, `security-approval` gate → Jira/Slack |
+| `.github/workflows/target-repo-ci-redteam.yml` | Workflow 2: Chained on `dev` via `workflow_run`, red-teams Vercel Preview with Promptfoo, `redteam-approval` gate → marks Draft PR Ready for manual merge to `main` |
 | `scripts/run_secagents_mcp.py` | Streamable HTTP MCP client, `uv.lock` parser, KEV checks, report decoder & PPTX builder |
 | `scripts/post_approval_notify.py` | Jira Cloud ticket & Slack Block Kit notifier for both `approved` and `rejected` decisions |
 | `.devcontainer/devcontainer.json` | Dev Container / Codespaces configuration (Python 3.11, forwards port 8501) |
